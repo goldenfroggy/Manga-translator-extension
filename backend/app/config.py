@@ -26,6 +26,9 @@ class Settings(BaseSettings):
 
     # Perf (doc 07 §2: chua 1 luong cho trinh duyet)
     intra_op_threads: int = 0  # 0 = auto (n_cpu - 1)
+    # OCR rec theo lô: máy yếu (i3) lời nhất khi gom nhiều crop/lần gọi; đổi qua
+    # .env MANGA_OCR_BATCH_SIZE nếu máy đích đo thấy khác (2026-11-21).
+    ocr_batch_size: int = 16
 
     # Model manager (doc 07 §3)
     idle_unload_minutes: int = 5

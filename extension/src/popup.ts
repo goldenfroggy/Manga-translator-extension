@@ -66,7 +66,23 @@ btn.addEventListener("click", async () => {
       } else if (result?.regions) {
         const n = result.regions.length;
         const translated = result.regions.filter((r: any) => r.vi_text).length;
-        showResult(`Ảnh ${done}: ${n} vùng (${translated} có dịch)${result.cached ? " — cache" : ""}.`, true);
+        const engine = result.engine?.translate ?? "?";
+        const timing = result.timing_ms?.translate;
+        showResult(
+          `Ảnh ${done}: ${n} vùng (${translated} có dịch) [translate=${engine}` +
+          `${timing != null ? `, ${timing}ms` : ""}]${result.cached ? " — cache" : ""}.`,
+          translated > 0
+        );
+        if (translated === 0) {
+          showResult(
+            engine === "failed"
+              ? "LLM lỗi — xem console backend (kết nối/provider)."
+              : engine === "off"
+                ? "LLM chưa cấu hình trong .env backend."
+                : "Không có bản dịch.",
+            false
+          );
+        }
         // Yêu cầu content script vẽ overlay lên ảnh
         chrome.tabs.sendMessage(tab.id!, { action: "renderResult", index, result }, () => {
           if (chrome.runtime.lastError) console.warn(chrome.runtime.lastError.message);
