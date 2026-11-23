@@ -170,8 +170,12 @@ function renderOverlay(img: HTMLImageElement, result: PageResult) {
     el.style.wordBreak = "break-word";
     el.textContent = region.vi_text;
 
-    // Auto-fit: bắt đầu từ 35% chiều cao bbox, thu dần tới khi vừa khung
-    let fs = Math.max(8, (y2 - y1) * sy * 0.35);
+    // Phải GẮN vào DOM trước khi đo: clientHeight của node rời = 0 → vòng
+    // auto-fit không chạy và chữ phóng to bị cắt (bẫy 2026-11-22).
+    layer.appendChild(el);
+
+    // Auto-fit: bắt đầu ≤35% chiều cao / 30% chiều rộng bbox, thu dần tới khi vừa
+    let fs = Math.max(8, Math.min((y2 - y1) * sy * 0.35, (x2 - x1) * sx * 0.3));
     el.style.fontSize = `${fs}px`;
     while (fs > 8 && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)) {
       fs -= 1;
@@ -182,7 +186,6 @@ function renderOverlay(img: HTMLImageElement, result: PageResult) {
     if (region.kind === "ocr_low") {
       el.style.outline = "2px solid rgba(255, 200, 0, 0.8)";
     }
-    layer.appendChild(el);
   }
 
   console.log(`Overlay: ${result.patches.length} patch, ${result.regions.length} vùng (${result.timing_ms?.total_ms ?? "?"}ms)`);
