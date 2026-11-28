@@ -142,7 +142,10 @@ function renderOverlay(img: HTMLImageElement, result: PageResult) {
     el.style.display = "flex";
     el.style.alignItems = "center";
     el.style.justifyContent = "center";
-    el.style.padding = "2px";
+    // Lề trong khung tính bằng px theo chiều cao bbox (padding % của CSS tính
+    // theo chiều rộng KHUNG CHỨA = cả ảnh → bbox hẹp bị bóp còn ~1px, bẫy 2026-11-23)
+    const pad = Math.max(2, Math.min(8, (y2 - y1) * sy * 0.06));
+    el.style.padding = `${pad}px`;
     el.style.boxSizing = "border-box";
     el.style.overflow = "hidden";
     el.style.textAlign = "center";
@@ -154,13 +157,20 @@ function renderOverlay(img: HTMLImageElement, result: PageResult) {
       text = luminance(bg) > 0.5 ? { r: 17, g: 17, b: 17 } : { r: 255, g: 255, b: 255 };
     }
     el.style.color = rgbToCss(text);
-    // Patch sạch đã là nền → KHÔNG vẽ hộp màu (tránh lộ ô xám).
-    // Chỉ dùng màu nền khi patch thiếu (encode lỗi).
-    const hasPatch = !!result.patches.find((p) => {
+    // Patch sạch đã là nền → KHÔNG vẽ hộp màu (tránh ô trắng đục chồng lên
+    // bong bóng bên cạnh). Chỉ tô khi vùng KHÔNG được patch che (encode lỗi).
+    // Lưu ý: sau khi gộp dòng, patch vẫn theo từng dòng (nhỏ hơn bbox) → phải
+    // kiểm theo DIỆN TÍCH PHỦ, không phải "có patch chứa trọn bbox" (bẫy 2026-11-23).
+    const boxArea = Math.max(1, (x2 - x1) * (y2 - y1));
+    let covered = 0;
+    for (const p of result.patches) {
+      if (!p.png_b64) continue;
       const [px1, py1, px2, py2] = p.bbox;
-      return px1 <= x1 && py1 <= y1 && px2 >= x2 && py2 >= y2 && p.png_b64;
-    });
-    if (!hasPatch) {
+      const iw = Math.min(px2, x2) - Math.max(px1, x1);
+      const ih = Math.min(py2, y2) - Math.max(py1, y1);
+      if (iw > 0 && ih > 0) covered += iw * ih;
+    }
+    if (covered < 0.3 * boxArea) {
       el.style.backgroundColor = rgbToCss(bg);
     }
     el.style.lineHeight = "1.15";
@@ -170,8 +180,12 @@ function renderOverlay(img: HTMLImageElement, result: PageResult) {
     el.style.wordBreak = "break-word";
     el.textContent = region.vi_text;
 
-    // Auto-fit: bắt đầu từ 35% chiều cao bbox, thu dần tới khi vừa khung
-    let fs = Math.max(8, (y2 - y1) * sy * 0.35);
+    // Phải GẮN vào DOM trước khi đo: clientHeight của node rời = 0 → vòng
+    // auto-fit không chạy và chữ phóng to bị cắt (bẫy 2026-11-22).
+    layer.appendChild(el);
+
+    // Auto-fit: bắt đầu ≤35% chiều cao / 30% chiều rộng bbox, thu dần tới khi vừa
+    let fs = Math.max(8, Math.min((y2 - y1) * sy * 0.35, (x2 - x1) * sx * 0.3));
     el.style.fontSize = `${fs}px`;
     while (fs > 8 && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)) {
       fs -= 1;
@@ -182,7 +196,6 @@ function renderOverlay(img: HTMLImageElement, result: PageResult) {
     if (region.kind === "ocr_low") {
       el.style.outline = "2px solid rgba(255, 200, 0, 0.8)";
     }
-    layer.appendChild(el);
   }
 
   console.log(`Overlay: ${result.patches.length} patch, ${result.regions.length} vùng (${result.timing_ms?.total_ms ?? "?"}ms)`);
