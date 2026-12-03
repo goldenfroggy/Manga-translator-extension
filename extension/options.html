@@ -2,9 +2,169 @@
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>Manga Translator Options</title>
+    <title>Manga Translator — Cài đặt</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 640px; margin: 24px auto; padding: 0 16px; color: #111827; font-size: 14px; }
+      h1 { font-size: 20px; }
+      h2 { font-size: 15px; margin-top: 24px; }
+      label { display: block; margin: 14px 0 4px; font-weight: 600; }
+      input[type="text"], input[type="number"], select { width: 100%; padding: 7px; box-sizing: border-box; border: 1px solid #d1d5db; border-radius: 5px; font-size: 14px; }
+      .hint { color: #6b7280; font-size: 12px; margin-top: 4px; line-height: 1.45; }
+      .row { display: flex; gap: 8px; align-items: center; margin-top: 14px; }
+      .row input[type="number"] { width: 110px; }
+      .model-row { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+      .model-row input { flex: 1; }
+      .model-row button { white-space: nowrap; }
+      button { padding: 8px 14px; border: 1px solid #d1d5db; border-radius: 5px; background: #fff; cursor: pointer; font-size: 14px; }
+      button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+      button:disabled { opacity: .6; cursor: default; }
+      #status { margin-top: 14px; padding: 8px 10px; border-radius: 5px; font-size: 13px; display: none; white-space: pre-wrap; }
+      #status.ok { display: block; background: #dcfce7; color: #14532d; }
+      #status.err { display: block; background: #fee2e2; color: #7f1d1d; }
+      #status.info { display: block; background: #eff6ff; color: #1e3a8a; }
+      #llmStatus { margin-top: 10px; white-space: pre-wrap; }
+      #llmStatus.ok { color: #15803d; }
+      #llmStatus.err { color: #b91c1c; }
+      fieldset { border: 1px solid #e5e7eb; border-radius: 8px; padding: 4px 16px 16px; margin-top: 20px; }
+      legend { font-weight: 600; padding: 0 6px; }
+      .actions { display: flex; gap: 8px; margin-top: 22px; flex-wrap: wrap; }
+      code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; }
+    </style>
   </head>
   <body>
-    <h1>Options</h1>
+    <h1>Cài đặt Manga Translator</h1>
+    <p class="hint">
+      Ảnh truyện <b>không rời máy</b> — chỉ văn bản (text bong bóng) được gửi tới LLM.
+      Khoá API chỉ nằm trong <code>backend/.env</code>, extension không bao giờ thấy.
+    </p>
+
+    <fieldset>
+      <legend>Backend</legend>
+      <label for="backendUrl">Địa chỉ backend</label>
+      <input type="text" id="backendUrl" placeholder="http://127.0.0.1:8791" spellcheck="false" />
+      <div class="hint">
+        Mặc định <code>http://127.0.0.1:8791</code>. Đổi khi backend chạy port khác
+        (sửa <code>MANGA_PORT</code> trong <code>backend/.env</code>). Chỉ dùng 127.0.0.1/localhost.
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Dịch (LLM)</legend>
+      <div class="hint">
+        Chọn provider/model cho tầng dịch. Cấu hình lưu ở backend (đè lên
+        <code>backend/.env</code>) và áp dụng ngay cho lần dịch tiếp theo.
+        <b>API key không nhập ở đây</b> — key chỉ nằm trong <code>backend/.env</code>
+        (<code>MANGA_LLM_API_KEY</code>).
+      </div>
+
+      <label for="llmProvider">Nhà cung cấp</label>
+      <select id="llmProvider">
+        <option value="gemini">Google Gemini (khuyến nghị)</option>
+        <option value="openrouter">OpenRouter</option>
+        <option value="deepseek">DeepSeek</option>
+        <option value="custom">Tùy chỉnh (OpenAI-compatible)</option>
+      </select>
+      <div class="hint">Chọn provider để điền sẵn Base URL + model; vẫn sửa được tự do.</div>
+
+      <label for="llmBaseUrl">Base URL (OpenAI-compatible)</label>
+      <input type="text" id="llmBaseUrl" spellcheck="false" placeholder="https://generativelanguage.googleapis.com/v1beta/openai/" />
+
+      <label for="llmApiKey">API key</label>
+      <input type="password" id="llmApiKey" autocomplete="new-password" spellcheck="false" placeholder="Đã cấu hình — nhập key mới để đổi" />
+      <div class="row" style="margin-top: 8px">
+        <button id="llmSaveKey">Lưu key</button>
+        <button id="llmClearKey">Xoá key</button>
+      </div>
+      <div class="hint">
+        Key chỉ gửi tới backend và lưu ở <code>backend/data/secrets.json</code>;
+        không lưu trong extension, không đồng bộ Chrome. Bấm “Xoá key” để quay lại
+        key trong <code>backend/.env</code> (nếu có).
+      </div>
+
+      <label for="llmModel">Model</label>
+      <div class="model-row">
+        <input type="text" id="llmModel" list="llmModels" spellcheck="false" placeholder="gemini-2.0-flash" />
+        <button id="llmFetchModels" title="Gọi provider để lấy danh sách model">Lấy model</button>
+      </div>
+      <datalist id="llmModels"></datalist>
+      <div class="hint">
+        Bấm “Lấy model” để tải danh sách từ provider; vẫn gõ model tự do được.
+        Danh sách chỉ hiện khi bấm vào ô Model.
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="llmTemperature">Temperature</label>
+          <input type="number" id="llmTemperature" min="0" max="2" step="0.1" />
+        </div>
+        <div>
+          <label for="llmTimeout">Timeout (giây)</label>
+          <input type="number" id="llmTimeout" min="1" max="600" step="5" />
+        </div>
+      </div>
+
+      <div class="hint" id="llmStatus">Đang đọc cấu hình từ backend …</div>
+      <div class="actions">
+        <button class="primary" id="llmSave">Lưu cấu hình LLM</button>
+        <button id="llmReset">Dùng lại provider/model .env</button>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Dịch &amp; hiển thị</legend>
+      <label for="langSrc">Ngôn ngữ nguồn</label>
+      <select id="langSrc">
+        <option value="en">Tiếng Anh (EN → VI)</option>
+        <option value="ja">Tiếng Nhật (JA → VI) — thử nghiệm (M7)</option>
+      </select>
+
+      <label for="fontFamily">Font chữ Việt trong bong bóng</label>
+      <input type="text" id="fontFamily" list="fonts" spellcheck="false" />
+      <datalist id="fonts">
+        <option value="system-ui, -apple-system, 'Segoe UI', sans-serif"></option>
+        <option value="Arial, Helvetica, sans-serif"></option>
+        <option value="'Segoe UI', Tahoma, sans-serif"></option>
+        <option value="'Times New Roman', Times, serif"></option>
+        <option value="'Comic Sans MS', 'Segoe UI', sans-serif"></option>
+        <option value="Verdana, Geneva, sans-serif"></option>
+      </datalist>
+      <div class="hint">Font có sẵn trên máy bạn — extension không tải font từ mạng.</div>
+
+      <label class="row" style="font-weight: 600">
+        <input type="checkbox" id="autoTranslate" />
+        Tự dịch ảnh mới khi cuộn tới (webtoon / lazy-load)
+      </label>
+      <div class="hint">
+        Bật: ảnh vào gần màn hình sẽ tự xếp hàng dịch (mỗi lần 1 ảnh, đúng 1 worker).
+        Tắt: chỉ dịch khi bấm “Dịch trang này”.
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Nhận diện ảnh truyện</legend>
+      <div class="row">
+        <div>
+          <label for="minWidth">Rộng tối thiểu (px)</label>
+          <input type="number" id="minWidth" min="50" step="10" />
+        </div>
+        <div>
+          <label for="minHeight">Cao tối thiểu (px)</label>
+          <input type="number" id="minHeight" min="50" step="10" />
+        </div>
+      </div>
+      <div class="hint">
+        Mặc định 400×500. Giảm nếu trang hiển thị ảnh nhỏ (webtoon thu nhỏ) → dễ bắt nhầm
+        logo/quảng cáo; tăng nếu bỏ sót ảnh truyện.
+      </div>
+    </fieldset>
+
+    <div class="actions">
+      <button class="primary" id="save">Lưu</button>
+      <button id="test">Lưu &amp; kiểm tra kết nối</button>
+      <button id="reset">Khôi phục mặc định</button>
+    </div>
+    <div id="status"></div>
+
+    <script type="module" src="/src/options.ts"></script>
   </body>
 </html>

@@ -64,7 +64,7 @@ def main() -> None:
         h = c.get("/health").json()
         llm_ready = h["llm"]["configured"]
         print("HEALTH:", json.dumps(h, ensure_ascii=False))
-        assert h["status"] == "ok" and h["version"] == "m2"
+        assert h["status"] == "ok" and h["version"] >= "m2"
         if not llm_ready:
             print("⚠ LLM chưa cấu hình (backend/.env) — chỉ test ổn định-không-chết")
 

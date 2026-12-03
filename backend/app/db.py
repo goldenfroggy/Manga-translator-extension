@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS chapters (
 CREATE TABLE IF NOT EXISTS translations (
     src_hash    TEXT NOT NULL,          -- sha256(json các {id,src_text}) của 1 trang
     lang        TEXT NOT NULL,
-    trans_ver   TEXT NOT NULL,          -- prompt_ver + model + idioms_ver (doc 04 §7)
+    trans_ver   TEXT NOT NULL,          -- prompt_ver + provider/model + idioms_ver (doc 04 §7)
     item_json   TEXT NOT NULL,          -- map {"<id>": "vi_text", ...}
     created_at  REAL NOT NULL,
     PRIMARY KEY (src_hash, lang, trans_ver)

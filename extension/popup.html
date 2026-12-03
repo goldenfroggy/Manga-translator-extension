@@ -4,19 +4,48 @@
     <meta charset="utf-8" />
     <title>Manga Translator</title>
     <style>
-      body { width: 260px; font-family: sans-serif; margin: 10px; }
+      body { width: 290px; font-family: system-ui, sans-serif; margin: 10px; font-size: 13px; }
+      h3 { margin: 0 0 8px; font-size: 15px; }
       button { width: 100%; padding: 8px; cursor: pointer; }
-      #status { margin-top: 8px; font-size: 12px; min-height: 16px; }
-      .result { margin-top: 8px; font-size: 12px; padding: 4px; background: #f0f0f0; border-radius: 4px; }
-      .ok { color: green; }
-      .err { color: red; }
+      button:disabled { cursor: default; opacity: .6; }
+      #status { margin-top: 8px; font-size: 12px; min-height: 16px; color: #444; }
+      .result { margin-top: 6px; font-size: 12px; padding: 5px 6px; background: #f3f4f6; border-radius: 4px; }
+      .ok { color: #166534; }
+      .err { color: #b91c1c; }
+      #backend { margin-bottom: 8px; padding: 6px; border-radius: 4px; background: #f3f4f6; font-size: 12px; line-height: 1.35; }
+      #backend.ok { background: #dcfce7; color: #14532d; }
+      #backend.err { background: #fee2e2; color: #7f1d1d; }
+      .power { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 12px; cursor: pointer; user-select: none; }
+      .power .label { font-weight: 600; color: #14532d; }
+      .power .label.off { color: #6b7280; }
+      .power input { position: absolute; opacity: 0; width: 0; height: 0; }
+      .power .track { position: relative; width: 38px; height: 20px; border-radius: 999px; background: #d1d5db; transition: background .15s; flex: none; }
+      .power .knob { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .15s; }
+      .power input:checked ~ .track { background: #16a34a; }
+      .power input:checked ~ .track .knob { transform: translateX(18px); }
+      .power input:focus-visible ~ .track { outline: 2px solid #2b7cff; outline-offset: 2px; }
+      .row { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; }
+      .row input { margin: 0; }
+      .footer { display: flex; gap: 6px; margin-top: 10px; }
+      .footer button { background: none; border: 1px solid #d1d5db; border-radius: 4px; padding: 5px; font-size: 12px; color: #374151; }
     </style>
   </head>
   <body>
     <h3>Manga Translator</h3>
+    <label class="power" for="enabled" title="Bật/tắt toàn bộ extension trên trang">
+      <span id="enabledLabel" class="label">Đang bật</span>
+      <input type="checkbox" id="enabled" checked aria-label="Bật extension" />
+      <span class="track" aria-hidden="true"><span class="knob"></span></span>
+    </label>
+    <div id="backend">Đang kiểm tra backend…</div>
     <button id="translate">Dịch trang này</button>
+    <label class="row"><input type="checkbox" id="auto" /> Tự dịch ảnh khi cuộn (webtoon)</label>
     <div id="status"></div>
     <div id="results"></div>
+    <div class="footer">
+      <button id="clear" title="Xoá chữ dịch khỏi trang (dịch lại từ đầu)">Xoá bản dịch</button>
+      <button id="options" title="URL backend, font, ngôn ngữ nguồn…">Cài đặt</button>
+    </div>
     <script type="module" src="/src/popup.ts"></script>
   </body>
 </html>
