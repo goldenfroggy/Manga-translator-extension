@@ -14,7 +14,7 @@ import { loadSettings, MtaSettings, onSettingsChanged } from "./settings";
 console.log("Manga Translator Service Worker started");
 
 export interface ApiError {
-  code: "backend_off" | "timeout" | "http" | "bad_response" | "image";
+  code: "backend_off" | "timeout" | "http" | "bad_response" | "image" | "disabled";
   message: string;
   hint?: string;
 }
@@ -33,6 +33,13 @@ type ApiResult<T> = { ok: true; data: T } | { ok: false; error: ApiError };
 const HEALTH_TIMEOUT_MS = 4000;
 const PROCESS_TIMEOUT_MS = 240_000; // OCR máy yếu ~12s/trang + LLM cả trang
 const RETRANSLATE_TIMEOUT_MS = 120_000;
+const MODELS_TIMEOUT_MS = 25_000; // GET /models có thể chậm với provider lớn
+
+const DISABLED: ApiError = {
+  code: "disabled",
+  message: "Extension đang tắt",
+  hint: "Bật extension trong popup rồi thử lại.",
+};
 
 let settings: MtaSettings | null = null;
 onSettingsChanged((s) => {
@@ -189,6 +196,39 @@ export async function saveLlmSettings(
   );
 }
 
+/** Lưu API key vào backend (data/secrets.json); gửi chuỗi rỗng để xoá. */
+export async function saveLlmKey(
+  apiKey: string
+): Promise<ApiResult<{ llm: LlmSettings }>> {
+  const { backendUrl } = await cfg();
+  return requestJson(
+    `${backendUrl}/settings/llm-key`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: apiKey }),
+    },
+    10_000
+  );
+}
+
+/** Lấy danh sách model từ provider (không lưu key gửi kèm). */
+export async function fetchModels(
+  baseUrl: string,
+  apiKey?: string
+): Promise<ApiResult<{ models: string[]; count: number }>> {
+  const { backendUrl } = await cfg();
+  return requestJson(
+    `${backendUrl}/settings/models`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base_url: baseUrl, api_key: apiKey || undefined }),
+    },
+    MODELS_TIMEOUT_MS
+  );
+}
+
 // ===== Ảnh: data URL → Blob (không dựa vào fetch(data:) trong service worker) =====
 function dataUrlToBlob(dataUrl: string): Blob {
   const m = /^data:([^;,]*)(;base64)?,([\s\S]*)$/.exec(dataUrl);
@@ -204,7 +244,8 @@ export async function processImageWithBackend(
   imageData: string | undefined,
   meta: { langSrc?: string; series?: string; chapter?: string; pageIndex?: number; imageUrl?: string } = {}
 ): Promise<ApiResult<any>> {
-  const { backendUrl, langSrc } = await cfg();
+  const { backendUrl, langSrc, enabled } = await cfg();
+  if (!enabled) return { ok: false, error: DISABLED };
 
   let blob: Blob | null = null;
   if (imageData) {
@@ -287,7 +328,8 @@ export async function retranslateBubbles(
   context: string[],
   langOverride?: string
 ): Promise<ApiResult<{ items: { id: number; vi: string }[]; engine: string }>> {
-  const { backendUrl, langSrc } = await cfg();
+  const { backendUrl, langSrc, enabled } = await cfg();
+  if (!enabled) return { ok: false, error: DISABLED };
   const r = await safeFetch(
     `${backendUrl}/pages/${encodeURIComponent(pageId)}/retranslate`,
     {
@@ -346,6 +388,15 @@ chrome.runtime.onMessage.addListener(
     }
     if (request.action === "saveLlmSettings") {
       saveLlmSettings(request.patch || {}).then(sendResponse);
+      return true;
+    }
+    if (request.action === "saveLlmKey") {
+      saveLlmKey(String(request.apiKey ?? "")).then(sendResponse);
+      return true;
+    }
+    if (request.action === "fetchModels") {
+      fetchModels(String(request.baseUrl ?? ""), request.apiKey ? String(request.apiKey) : undefined)
+        .then(sendResponse);
       return true;
     }
     return false;

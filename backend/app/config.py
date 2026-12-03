@@ -1,4 +1,5 @@
-# Cấu hình backend. API keys chỉ nằm ở .env (doc 01 §2)
+# Cấu hình backend. API key nằm ở .env hoặc data/secrets.json (do Options ghi);
+# KHÔNG bao giờ trả về API (doc 01 §2).
 import json
 import os
 from functools import lru_cache
@@ -11,7 +12,7 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
 # Ghi đè runtime (M3, doc 02 §3 GET/PUT /settings): provider/model LLM do extension
 # chọn. CHỈ các trường KHÔNG bí mật; `llm_api_key` không bao giờ được ghi/nhận từ
-# extension — key luôn đọc từ .env (ràng buộc doc 01 §2).
+# PUT /settings — key đến từ .env hoặc data/secrets.json (PUT /settings/llm-key).
 OVERRIDABLE = ("llm_base_url", "llm_model", "llm_temperature", "llm_timeout_s")
 
 
@@ -44,7 +45,7 @@ class Settings(BaseSettings):
     # ===== Dịch LLM (doc 04 §2, M2) =====
     # Mater default: Gemini qua endpoint OpenAI-compat của Google. Đổi provider
     # khác (DeepSeek/OpenRouter/local) chỉ cần đổi base_url + model qua .env.
-    # API key CHỈ nằm ở .env (ràng buộc doc 01 §2) — không hardcode, không log.
+    # API key: .env hoặc data/secrets.json (Options ghi) — không hardcode, không log.
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     llm_model: str = "gemini-2.0-flash"
     llm_api_key: str = ""
@@ -56,6 +57,49 @@ def runtime_settings_path() -> Path:
     """File JSON ghi đè phi-bí-mật (cùng thư mục data/ — không commit)."""
     raw = os.environ.get("MANGA_DATA_DIR")
     return (Path(raw) if raw else BACKEND_ROOT / "data") / "settings.json"
+
+
+def secrets_path() -> Path:
+    """File bí mật do Options ghi (API key) — KHÔNG commit, không trả qua API."""
+    raw = os.environ.get("MANGA_DATA_DIR")
+    return (Path(raw) if raw else BACKEND_ROOT / "data") / "secrets.json"
+
+
+def secret_overrides() -> dict[str, Any]:
+    """API key đã lưu qua Options (nếu có). File hư → bỏ qua, không chết backend."""
+    f = secrets_path()
+    if not f.exists():
+        return {}
+    try:
+        raw = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    key = raw.get("llm_api_key")
+    return {"llm_api_key": key.strip()} if isinstance(key, str) and key.strip() else {}
+
+
+def save_llm_key(api_key: str | None) -> Settings:
+    """Lưu/xoá API key từ Options (key rỗng/None = xoá file bí mật).
+
+    Key KHÔNG bao giờ được trả về API hay ghi log; file cố gắng đặt quyền 0600
+    (POSIX; Windows có thể bỏ qua nếu không hỗ trợ).
+    """
+    f = secrets_path()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    key = (api_key or "").strip()
+    if not key:
+        if f.exists():
+            f.unlink()
+    else:
+        f.write_text(json.dumps({"llm_api_key": key}, ensure_ascii=False), encoding="utf-8")
+        try:
+            os.chmod(f, 0o600)
+        except OSError:
+            pass
+    get_settings.cache_clear()
+    return get_settings()
 
 
 def runtime_overrides() -> dict[str, Any]:
@@ -73,14 +117,16 @@ def runtime_overrides() -> dict[str, Any]:
 
 
 def _build_settings() -> Settings:
-    """Settings từ .env, rồi áp ghi đè runtime (file hư → bỏ qua, không chết backend)."""
+    """Settings từ .env, rồi áp key Options + ghi đè runtime (file hư → bỏ qua)."""
     base = Settings()
+    secret = secret_overrides()
     over = runtime_overrides()
-    if not over:
+    if not secret and not over:
         return base
     # model_dump điền sẵn mọi trường (kể cả api_key từ .env) → env không ghi đè
     data = base.model_dump()
-    data.update(over)
+    data.update(secret)  # key nhập qua Options (data/secrets.json) — áp cả khi không có overrides
+    data.update(over)  # base_url/model/temperature/timeout
     try:
         return Settings(**data)
     except (ValueError, TypeError):

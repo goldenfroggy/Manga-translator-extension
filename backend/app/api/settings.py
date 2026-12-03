@@ -19,8 +19,10 @@ from app.config import (
     clear_runtime_settings,
     get_settings,
     runtime_overrides,
+    save_llm_key,
     save_runtime_settings,
 )
+from app.translate.provider import LLMError, OpenAICompatProvider
 
 router = APIRouter()
 
@@ -33,6 +35,19 @@ class LLMSettingsUpdate(BaseModel):
     temperature: float | None = None
     timeout_s: float | None = None
     reset: bool = False
+
+
+class LLMKeyUpdate(BaseModel):
+    """Key nhập từ Options. `api_key` rỗng/None = xoá key đã lưu."""
+
+    api_key: str | None = None
+
+
+class ModelsRequest(BaseModel):
+    """Tham số cho nút "Lấy model" — không lưu gì vào backend."""
+
+    base_url: str | None = None
+    api_key: str | None = None
 
 
 def _state(settings: Settings) -> dict:
@@ -85,3 +100,42 @@ def update_settings(req: LLMSettingsUpdate, settings: Settings = Depends(get_set
 
     reset_translator()  # provider/model đổi → tạo lại PageTranslator (không dùng cấu hình cũ)
     return _state(new)
+
+
+@router.put("/settings/llm-key")
+def update_llm_key(req: LLMKeyUpdate):
+    """Lưu/xoá API key do người dùng nhập ở Options.
+
+    Key được ghi vào `backend/data/secrets.json` (gitignored, cố gắng 0600) —
+    KHÔNG ghi vào `.env`, KHÔNG trả lại trong response, KHÔNG log. Gửi chuỗi
+    rỗng để xoá key đã lưu (quay lại key trong `.env` nếu có).
+    """
+    key = (req.api_key or "").strip()
+    if len(key) > 4096:
+        raise HTTPException(400, "API key quá dài (tối đa 4096 ký tự)")
+    new = save_llm_key(key or None)
+    reset_translator()  # provider giữ key lúc khởi tạo
+    return _state(new)
+
+
+@router.post("/settings/models")
+def fetch_models(req: ModelsRequest, settings: Settings = Depends(get_settings)):
+    """Lấy danh sách model từ provider (OpenAI-compatible `GET /models`).
+
+    `base_url`/`api_key` là tuỳ chọn: nếu không gửi thì dùng cấu hình đã lưu.
+    Key gửi lên chỉ dùng cho request này, KHÔNG được lưu.
+    """
+    base = (req.base_url or settings.llm_base_url).strip()
+    if not (base.startswith("http://") or base.startswith("https://")):
+        raise HTTPException(400, "base_url phải bắt đầu bằng http:// hoặc https://")
+    key = (req.api_key or "").strip() or settings.llm_api_key
+    if not key:
+        raise HTTPException(400, "Chưa có API key — nhập API key rồi thử lại")
+
+    tmp = settings.model_copy(update={"llm_base_url": base, "llm_api_key": key})
+    try:
+        models = OpenAICompatProvider(tmp).list_models()
+    except LLMError as exc:
+        # Không trả key; chỉ thông điệp lỗi provider (HTTP status/text ngắn)
+        raise HTTPException(502, str(exc)) from exc
+    return {"models": models, "count": len(models)}

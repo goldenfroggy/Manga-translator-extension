@@ -15,6 +15,15 @@
       #backend { margin-bottom: 8px; padding: 6px; border-radius: 4px; background: #f3f4f6; font-size: 12px; line-height: 1.35; }
       #backend.ok { background: #dcfce7; color: #14532d; }
       #backend.err { background: #fee2e2; color: #7f1d1d; }
+      .power { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 12px; cursor: pointer; user-select: none; }
+      .power .label { font-weight: 600; color: #14532d; }
+      .power .label.off { color: #6b7280; }
+      .power input { position: absolute; opacity: 0; width: 0; height: 0; }
+      .power .track { position: relative; width: 38px; height: 20px; border-radius: 999px; background: #d1d5db; transition: background .15s; flex: none; }
+      .power .knob { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .15s; }
+      .power input:checked ~ .track { background: #16a34a; }
+      .power input:checked ~ .track .knob { transform: translateX(18px); }
+      .power input:focus-visible ~ .track { outline: 2px solid #2b7cff; outline-offset: 2px; }
       .row { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; }
       .row input { margin: 0; }
       .footer { display: flex; gap: 6px; margin-top: 10px; }
@@ -23,6 +32,11 @@
   </head>
   <body>
     <h3>Manga Translator</h3>
+    <label class="power" for="enabled" title="Bật/tắt toàn bộ extension trên trang">
+      <span id="enabledLabel" class="label">Đang bật</span>
+      <input type="checkbox" id="enabled" checked aria-label="Bật extension" />
+      <span class="track" aria-hidden="true"><span class="knob"></span></span>
+    </label>
     <div id="backend">Đang kiểm tra backend…</div>
     <button id="translate">Dịch trang này</button>
     <label class="row"><input type="checkbox" id="auto" /> Tự dịch ảnh khi cuộn (webtoon)</label>

@@ -5,6 +5,8 @@
 // để một nguồn sự thật duy nhất — không hardcode URL/port ở nơi khác nữa.
 
 export interface MtaSettings {
+  /** Bật/tắt toàn bộ extension trên trang (popup). */
+  enabled: boolean;
   /** Backend local, vd `http://127.0.0.1:8791` (không có dấu / cuối). */
   backendUrl: string;
   /** Ngôn ngữ nguồn gửi backend (backend hiện hỗ trợ en; ja là M7). */
@@ -21,6 +23,7 @@ export interface MtaSettings {
 export const SETTINGS_KEY = "mta_settings";
 
 export const DEFAULTS: MtaSettings = {
+  enabled: true,
   backendUrl: "http://127.0.0.1:8791",
   langSrc: "en",
   fontFamily: "system-ui, -apple-system, 'Segoe UI', sans-serif",
@@ -43,6 +46,7 @@ function sanitize(partial: Partial<MtaSettings>): MtaSettings {
     return Number.isFinite(n) && n >= min ? Math.round(n) : def;
   };
   return {
+    enabled: partial.enabled !== false,
     backendUrl: normalizeBackendUrl(String(partial.backendUrl ?? DEFAULTS.backendUrl)),
     langSrc: partial.langSrc === "ja" ? "ja" : "en",
     fontFamily:

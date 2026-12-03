@@ -20,7 +20,9 @@ const statusEl = $<HTMLDivElement>("status");
 
 const llmProviderEl = $<HTMLSelectElement>("llmProvider");
 const llmBaseUrlEl = $<HTMLInputElement>("llmBaseUrl");
+const llmApiKeyEl = $<HTMLInputElement>("llmApiKey");
 const llmModelEl = $<HTMLInputElement>("llmModel");
+const llmModelsEl = $<HTMLDataListElement>("llmModels");
 const llmTempEl = $<HTMLInputElement>("llmTemperature");
 const llmTimeoutEl = $<HTMLInputElement>("llmTimeout");
 const llmStatusEl = $<HTMLDivElement>("llmStatus");
@@ -106,19 +108,37 @@ function detectProvider(baseUrl: string): string {
   return "custom";
 }
 
+function applyKeyState(llm: LlmSettings): void {
+  // Không giữ key trong trang; chỉ đổi placeholder theo trạng thái backend.
+  llmApiKeyEl.value = "";
+  llmApiKeyEl.placeholder = llm.key_configured
+    ? "Đã cấu hình — nhập key mới để đổi"
+    : "Dán API key…";
+}
+
 function fillLlm(llm: LlmSettings): void {
   llmProviderEl.value = detectProvider(llm.base_url);
   llmBaseUrlEl.value = llm.base_url;
   llmModelEl.value = llm.model;
   llmTempEl.value = String(llm.temperature);
   llmTimeoutEl.value = String(llm.timeout_s);
+  applyKeyState(llm);
 
   const keyNote = llm.key_configured
-    ? "API key: đã cấu hình trong backend/.env."
-    : "API key: CHƯA cấu hình — thêm MANGA_LLM_API_KEY vào backend/.env rồi khởi động lại backend.";
+    ? "API key: đã cấu hình trong backend."
+    : "API key: CHƯA cấu hình — nhập key ở trên hoặc thêm MANGA_LLM_API_KEY vào backend/.env.";
   const over = Object.keys(llm.overrides || {});
   const overNote = over.length ? ` Đang ghi đè .env: ${over.join(", ")}.` : " Đang dùng giá trị từ backend/.env.";
   setLlmStatus(`${keyNote}${overNote}`, llm.key_configured ? "ok" : "err");
+}
+
+function populateModels(models: string[]): void {
+  llmModelsEl.innerHTML = "";
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m;
+    llmModelsEl.appendChild(opt);
+  }
 }
 
 async function loadLlm(): Promise<void> {
@@ -180,6 +200,72 @@ async function saveLlm(): Promise<void> {
   setLlmStatus("Đã lưu cấu hình LLM — áp dụng cho lần dịch tiếp theo.", "ok");
 }
 
+async function saveKey(): Promise<void> {
+  const key = llmApiKeyEl.value.trim();
+  if (!key) {
+    setLlmStatus("Nhập API key trước khi bấm Lưu key.", "err");
+    return;
+  }
+  setLlmStatus("Đang lưu API key vào backend …", "info");
+  const r = await send({ action: "saveLlmKey", apiKey: key });
+  if (!r) {
+    setLlmStatus("Không gọi được service worker — nạp lại extension ở chrome://extensions.", "err");
+    return;
+  }
+  if (!r.ok) {
+    const e = r.error || {};
+    setLlmStatus(`${e.message ?? "Lưu key thất bại."}${e.hint ? `\n${e.hint}` : ""}`, "err");
+    return;
+  }
+  llmApiKeyEl.value = ""; // không giữ key trong trang
+  applyKeyState(r.data.llm); // không đụng Base URL/model người dùng đang sửa
+  setLlmStatus("Đã lưu API key vào backend (không lưu trong extension).", "ok");
+}
+
+async function clearKey(): Promise<void> {
+  if (!confirm("Xoá API key đã lưu trong backend? (Sẽ dùng lại key trong backend/.env nếu có)")) return;
+  setLlmStatus("Đang xoá API key …", "info");
+  const r = await send({ action: "saveLlmKey", apiKey: "" });
+  if (!r) {
+    setLlmStatus("Không gọi được service worker — nạp lại extension ở chrome://extensions.", "err");
+    return;
+  }
+  if (!r.ok) {
+    const e = r.error || {};
+    setLlmStatus(`${e.message ?? "Xoá key thất bại."}${e.hint ? `\n${e.hint}` : ""}`, "err");
+    return;
+  }
+  applyKeyState(r.data.llm); // giữ nguyên Base URL/model đang sửa
+  setLlmStatus("Đã xoá key đã lưu — dùng lại key trong backend/.env (nếu có).", "ok");
+}
+
+async function fetchModels(): Promise<void> {
+  const base = llmBaseUrlEl.value.trim();
+  if (!/^https?:\/\//i.test(base)) {
+    setLlmStatus("Base URL phải bắt đầu bằng http:// hoặc https://.", "err");
+    return;
+  }
+  const key = llmApiKeyEl.value.trim();
+  setLlmStatus("Đang lấy danh sách model từ provider …", "info");
+  const r = await send({ action: "fetchModels", baseUrl: base, apiKey: key || undefined });
+  if (!r) {
+    setLlmStatus("Không gọi được service worker — nạp lại extension ở chrome://extensions.", "err");
+    return;
+  }
+  if (!r.ok) {
+    const e = r.error || {};
+    setLlmStatus(`${e.message ?? "Không lấy được danh sách model."}${e.hint ? `\n${e.hint}` : ""}`, "err");
+    return;
+  }
+  const models: string[] = r.data?.models || [];
+  populateModels(models);
+  const note = key ? " (key đang dùng để thử, chưa lưu — bấm Lưu key nếu muốn giữ)" : "";
+  setLlmStatus(
+    `Đã lấy ${models.length} model — bấm vào ô Model để chọn (vẫn gõ tự do được).${note}`,
+    "ok"
+  );
+}
+
 async function resetLlm(): Promise<void> {
   if (!confirm("Bỏ mọi ghi đè provider/model và dùng lại giá trị trong backend/.env?")) return;
   setLlmStatus("Đang khôi phục từ backend/.env …", "info");
@@ -222,9 +308,13 @@ llmProviderEl.addEventListener("change", () => {
   if (!preset) return; // "custom": giữ nguyên giá trị người dùng đã nhập
   llmBaseUrlEl.value = preset.base;
   llmModelEl.value = preset.model;
+  populateModels([]); // danh sách model cũ không còn đúng provider
 });
 
 $<HTMLButtonElement>("llmSave").addEventListener("click", () => void saveLlm());
+$<HTMLButtonElement>("llmFetchModels").addEventListener("click", () => void fetchModels());
+$<HTMLButtonElement>("llmSaveKey").addEventListener("click", () => void saveKey());
+$<HTMLButtonElement>("llmClearKey").addEventListener("click", () => void clearKey());
 $<HTMLButtonElement>("llmReset").addEventListener("click", () => void resetLlm());
 
 $<HTMLButtonElement>("save").addEventListener("click", async () => {

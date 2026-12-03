@@ -12,6 +12,9 @@
       .hint { color: #6b7280; font-size: 12px; margin-top: 4px; line-height: 1.45; }
       .row { display: flex; gap: 8px; align-items: center; margin-top: 14px; }
       .row input[type="number"] { width: 110px; }
+      .model-row { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+      .model-row input { flex: 1; }
+      .model-row button { white-space: nowrap; }
       button { padding: 8px 14px; border: 1px solid #d1d5db; border-radius: 5px; background: #fff; cursor: pointer; font-size: 14px; }
       button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
       button:disabled { opacity: .6; cursor: default; }
@@ -66,8 +69,28 @@
       <label for="llmBaseUrl">Base URL (OpenAI-compatible)</label>
       <input type="text" id="llmBaseUrl" spellcheck="false" placeholder="https://generativelanguage.googleapis.com/v1beta/openai/" />
 
+      <label for="llmApiKey">API key</label>
+      <input type="password" id="llmApiKey" autocomplete="new-password" spellcheck="false" placeholder="Đã cấu hình — nhập key mới để đổi" />
+      <div class="row" style="margin-top: 8px">
+        <button id="llmSaveKey">Lưu key</button>
+        <button id="llmClearKey">Xoá key</button>
+      </div>
+      <div class="hint">
+        Key chỉ gửi tới backend và lưu ở <code>backend/data/secrets.json</code>;
+        không lưu trong extension, không đồng bộ Chrome. Bấm “Xoá key” để quay lại
+        key trong <code>backend/.env</code> (nếu có).
+      </div>
+
       <label for="llmModel">Model</label>
-      <input type="text" id="llmModel" spellcheck="false" placeholder="gemini-2.0-flash" />
+      <div class="model-row">
+        <input type="text" id="llmModel" list="llmModels" spellcheck="false" placeholder="gemini-2.0-flash" />
+        <button id="llmFetchModels" title="Gọi provider để lấy danh sách model">Lấy model</button>
+      </div>
+      <datalist id="llmModels"></datalist>
+      <div class="hint">
+        Bấm “Lấy model” để tải danh sách từ provider; vẫn gõ model tự do được.
+        Danh sách chỉ hiện khi bấm vào ô Model.
+      </div>
 
       <div class="row">
         <div>
@@ -83,7 +106,7 @@
       <div class="hint" id="llmStatus">Đang đọc cấu hình từ backend …</div>
       <div class="actions">
         <button class="primary" id="llmSave">Lưu cấu hình LLM</button>
-        <button id="llmReset">Dùng lại backend/.env</button>
+        <button id="llmReset">Dùng lại provider/model .env</button>
       </div>
     </fieldset>
 

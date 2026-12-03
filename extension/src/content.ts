@@ -82,6 +82,7 @@ let sessionIds: string[] = [];
 
 // ===== Quét ảnh =====
 function qualifies(img: HTMLImageElement): boolean {
+  if (!settings.enabled) return false;
   if (!img.isConnected) return false;
   const r = img.getBoundingClientRect();
   if (r.width < settings.minWidth || r.height < settings.minHeight) return false;
@@ -89,6 +90,7 @@ function qualifies(img: HTMLImageElement): boolean {
 }
 
 function scanImages(): void {
+  if (!settings.enabled) return;
   for (const img of Array.from(document.querySelectorAll("img"))) {
     if (!qualifies(img)) continue;
     const src = img.currentSrc || img.src;
@@ -154,6 +156,7 @@ function retryable(e: Entry): boolean {
 }
 
 function enqueue(entry: Entry, auto = false): void {
+  if (!settings.enabled) return;
   if (!retryable(entry)) return;
   if (entry.status === "queued" || entry.status === "processing") return;
   if (Date.now() < backendDownUntil) return;
@@ -168,6 +171,10 @@ async function pump(): Promise<void> {
   pumping = true;
   try {
     while (queue.length) {
+      if (!settings.enabled) {
+        queue.length = 0;
+        break;
+      }
       const entry = queue.shift()!;
       if (!entry.img.isConnected) {
         entry.status = "idle";
@@ -181,6 +188,10 @@ async function pump(): Promise<void> {
 }
 
 async function translateEntry(entry: Entry): Promise<void> {
+  if (!settings.enabled) {
+    entry.status = "idle";
+    return;
+  }
   entry.status = "processing";
   entry.lastError = undefined;
   if (entry.auto) toast("Đang dịch ảnh khi cuộn…", "info", 2500);
@@ -193,6 +204,10 @@ async function translateEntry(entry: Entry): Promise<void> {
       langSrc: settings.langSrc,
       imageUrl: entry.img.currentSrc || entry.img.src,
     });
+    if (!settings.enabled) {
+      entry.status = "idle";
+      return;
+    }
     if (!resp) {
       entry.status = "error";
       entry.lastError = { code: "orphan", message: "Extension vừa được nạp lại", hint: "F5 trang này rồi thử lại." };
@@ -252,6 +267,7 @@ async function imagePayload(img: HTMLImageElement): Promise<{ imageData?: string
 // ===== Observer =====
 const intersection = new IntersectionObserver(
   (list) => {
+    if (!settings.enabled) return;
     for (const item of list) {
       if (!item.isIntersecting) continue;
       const id = imgToId.get(item.target as HTMLImageElement);
@@ -290,6 +306,7 @@ window.addEventListener("resize", () => {
 
 // ===== Overlay (doc 06 §4): patch sạch trước, rồi chữ Việt =====
 function renderOverlay(entry: Entry): void {
+  if (!settings.enabled) return;
   const { img, result } = entry;
   if (!result || !img.isConnected) return;
 
@@ -470,6 +487,7 @@ function selectRegion(entry: Entry, regionId: number): void {
 
 // ===== Dịch lại 1 bong bóng (Alt+R, doc 02 §3 /pages/{id}/retranslate) =====
 async function retranslateRegion(entry: Entry, regionId: number): Promise<void> {
+  if (!settings.enabled) return;
   const region = entry.result?.regions.find((r) => r.id === regionId);
   const el = entry.regionEls.get(regionId);
   if (!region?.src_text) {
@@ -517,6 +535,7 @@ async function retranslateRegion(entry: Entry, regionId: number): Promise<void> 
 
 // ===== Phím tắt =====
 document.addEventListener("keydown", (ev) => {
+  if (!settings.enabled) return;
   if (ev.key === "Alt") setOverlaysHidden(true);
   if (ev.altKey && (ev.key === "t" || ev.key === "T")) {
     ev.preventDefault();
@@ -621,6 +640,7 @@ function snapshot() {
   const busy = pumping || queue.length > 0;
   const lastErr = all.find((e) => e.lastError)?.lastError;
   return {
+    enabled: settings.enabled,
     total: all.length,
     done: all.filter((e) => e.status === "done").length,
     sessionTotal: sessionIds.length,
@@ -634,6 +654,7 @@ function snapshot() {
 
 /** Dịch N ảnh đầu (theo thứ tự trong DOM = thứ tự đọc). */
 function translatePage(limit = MAX_PER_RUN): number {
+  if (!settings.enabled) return 0;
   scanImages();
   const targets = [...entries.values()]
     .filter((e) => e.img.isConnected && e.status !== "done" && retryable(e))
@@ -718,34 +739,36 @@ async function getBase64FromImage(img: HTMLImageElement): Promise<string> {
 }
 
 // ===== Khởi động: nạp settings rồi quét =====
+function enqueueVisible(auto = true): void {
+  if (!settings.enabled || !settings.autoTranslate) return;
+  for (const e of entries.values()) {
+    const r = e.img.getBoundingClientRect();
+    if (r.top < innerHeight + 400 && r.bottom > -400 && retryable(e)) enqueue(e, auto);
+  }
+}
+
 void (async () => {
   settings = await loadSettings();
   onSettingsChanged((s) => {
+    const wasEnabled = settings.enabled;
     settings = s;
-    scheduleScan(100);
-    if (s.autoTranslate) {
-      // Bật tự dịch → xử lý ngay ảnh đang trong tầm nhìn
-      for (const e of entries.values()) {
-        const r = e.img.getBoundingClientRect();
-        if (r.top < innerHeight + 400 && r.bottom > -400) enqueue(e, true);
-      }
+    if (!s.enabled) {
+      // Tắt extension: bỏ overlay + hàng đợi; request đang chạy sẽ tự bỏ kết quả.
+      clearOverlays();
+      backendDownUntil = 0;
+      return;
     }
+    if (!wasEnabled) scanImages();
+    scheduleScan(100);
+    enqueueVisible(true);
   });
   scanImages();
-  if (settings.autoTranslate) {
-    for (const e of entries.values()) {
-      const r = e.img.getBoundingClientRect();
-      if (r.top < innerHeight + 400 && r.bottom > -400) enqueue(e, true);
-    }
-  }
+  enqueueVisible(true);
 })();
 
 // Backend tắt rồi bật lại: IntersectionObserver không bắn lại cho ảnh đứng yên
 // → tự thử lại ảnh đang gần màn hình mỗi 15s (khi đã hết cooldown).
 setInterval(() => {
-  if (!settings.autoTranslate || Date.now() < backendDownUntil) return;
-  for (const e of entries.values()) {
-    const r = e.img.getBoundingClientRect();
-    if (r.top < innerHeight + 400 && r.bottom > -400 && retryable(e)) enqueue(e, true);
-  }
+  if (!settings.enabled || !settings.autoTranslate || Date.now() < backendDownUntil) return;
+  enqueueVisible(true);
 }, 15_000);

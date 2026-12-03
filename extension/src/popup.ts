@@ -15,10 +15,24 @@ interface ApiError {
 const btn = document.getElementById("translate") as HTMLButtonElement;
 const clearBtn = document.getElementById("clear") as HTMLButtonElement;
 const optionsBtn = document.getElementById("options") as HTMLButtonElement;
+const enabledEl = document.getElementById("enabled") as HTMLInputElement;
+const enabledLabelEl = document.getElementById("enabledLabel")!;
 const autoEl = document.getElementById("auto") as HTMLInputElement;
 const statusEl = document.getElementById("status")!;
 const resultsEl = document.getElementById("results")!;
 const backendEl = document.getElementById("backend")!;
+
+let enabled = true;
+
+function applyEnabled(on: boolean): void {
+  enabled = on;
+  enabledEl.checked = on;
+  enabledLabelEl.textContent = on ? "Đang bật" : "Đang tắt";
+  enabledLabelEl.className = on ? "label" : "label off";
+  btn.disabled = !on;
+  autoEl.disabled = !on;
+  if (!on) setStatus("Extension đang tắt — bật lại để dịch.", false);
+}
 
 function setStatus(text: string, isError = false): void {
   statusEl.textContent = text;
@@ -78,7 +92,9 @@ async function refreshHealth(): Promise<boolean> {
     backendEl.className = "ok";
     backendEl.textContent =
       `Backend OK (${h.version}${ram})` +
-      (h.llmConfigured ? ` — LLM: ${h.llmModel ?? "?"}` : " — ⚠ LLM chưa cấu hình (.env)");
+      (h.llmConfigured
+        ? ` — LLM: ${h.llmModel ?? "?"}`
+        : " — ⚠ LLM chưa cấu hình (Cài đặt → Dịch (LLM))");
     return true;
   }
   const err = h.error as ApiError | undefined;
@@ -123,6 +139,10 @@ async function waitForCompletion(tabId: number): Promise<void> {
 }
 
 btn.addEventListener("click", async () => {
+  if (!enabled) {
+    setStatus("Extension đang tắt — bật lại trước khi dịch.", true);
+    return;
+  }
   resultsEl.innerHTML = "";
   setStatus("");
   btn.disabled = true;
@@ -154,7 +174,7 @@ btn.addEventListener("click", async () => {
   } catch (e: any) {
     setStatus(`Lỗi: ${e?.message ?? e}`, true);
   } finally {
-    btn.disabled = false;
+    btn.disabled = !enabled;
   }
 });
 
@@ -167,9 +187,23 @@ clearBtn.addEventListener("click", async () => {
 
 optionsBtn.addEventListener("click", () => chrome.runtime.openOptionsPage());
 
+// ===== Bật/tắt toàn bộ extension =====
+enabledEl.addEventListener("change", async () => {
+  const next = enabledEl.checked;
+  applyEnabled(next);
+  await saveSettings({ enabled: next });
+  if (next) {
+    await refreshHealth();
+    setStatus("Đã bật extension.");
+  } else {
+    setStatus("Đã tắt extension — overlay đã được xoá khỏi trang.");
+  }
+});
+
 // ===== Tự dịch khi cuộn =====
 void (async () => {
   const s = await loadSettings();
+  applyEnabled(s.enabled);
   autoEl.checked = s.autoTranslate;
   await refreshHealth();
 })();

@@ -108,5 +108,20 @@ if (llm?.ok !== false || !llm?.error?.code) {
 }
 console.log(`OK: getLlmSettings khi backend tắt → code=${llm.error.code}`);
 
+// 4) Lưu key / lấy model khi backend tắt → lỗi có cấu trúc
+const key = await ask({ action: "saveLlmKey", apiKey: "sk-test" });
+if (key?.ok !== false || !key?.error?.code) {
+  console.error("FAIL saveLlmKey phải trả {ok:false,error.code}", key);
+  process.exit(1);
+}
+console.log(`OK: saveLlmKey khi backend tắt → code=${key.error.code}`);
+
+const models = await ask({ action: "fetchModels", baseUrl: "https://example.invalid/v1" });
+if (models?.ok !== false || !models?.error?.code) {
+  console.error("FAIL fetchModels phải trả {ok:false,error.code}", models);
+  process.exit(1);
+}
+console.log(`OK: fetchModels khi backend tắt → code=${models.error.code}`);
+
 console.log("\n=== SMOKE BUNDLE EXTENSION: PASS ===");
 process.exit(0);

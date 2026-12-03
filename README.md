@@ -11,7 +11,7 @@ Extension Chrome + backend Python chạy local (OCR/inpaint không rời máy, c
 
 ## Cấu hình dịch (LLM)
 
-Tạo `backend\.env` (mẫu: `backend\.env.example`) và điền khoá API — **khoá chỉ nằm ở backend, extension không bao giờ thấy**:
+Tạo `backend\.env` (mẫu: `backend\.env.example`) và điền khoá API — **khoá chỉ nằm ở backend, extension không lưu khoá**:
 
 ```
 MANGA_LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
@@ -21,19 +21,24 @@ MANGA_LLM_API_KEY=...
 
 Không có key: OCR/inpaint vẫn chạy (ảnh sạch chữ gốc), chỉ không có bản dịch; `/health` báo `llm.configured=false`.
 
-**Đổi provider/model ngay trong extension:** mở **Cài đặt → Dịch (LLM)** → chọn
-Gemini / OpenRouter / DeepSeek / Tùy chỉnh, sửa Base URL + model rồi **Lưu cấu hình LLM**.
-Cấu hình ghi vào `backend/data/settings.json` (đè lên `.env`, áp dụng ngay, không cần
-restart backend); nút **Dùng lại backend/.env** xoá ghi đè. **API key vẫn chỉ nhập ở
-`backend/.env`** — extension không có ô nhập và không bao giờ thấy key.
+**Đổi provider/model/API key ngay trong extension:** mở **Cài đặt → Dịch (LLM)**:
+- Chọn Gemini / OpenRouter / DeepSeek / Tùy chỉnh, sửa Base URL + model rồi **Lưu cấu hình LLM**.
+- Nhập **API key** (ô ẩn ký tự) → **Lưu key**; key được ghi vào `backend/data/secrets.json`
+  (gitignored, không trả lại qua API), **không lưu trong extension / không sync Chrome**.
+  Nút **Xoá key** quay lại key trong `backend/.env`.
+- Bấm **Lấy model** để tải danh sách model từ provider; ô Model là combo box vừa chọn vừa gõ tự do.
+
+Cấu hình provider/model ghi vào `backend/data/settings.json` (đè lên `.env`, áp dụng ngay,
+không cần restart backend); nút **Dùng lại backend/.env** xoá ghi đè.
 
 ## Cài extension (Chrome/Edge, MV3)
 
 1. `cd extension` → `npm install` → `npm run build` (ra `extension/dist/`).
 2. Mở `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn `extension/dist`.
-3. Mở trang truyện, bấm icon extension → **Dịch trang này**.
-   - Bấm **Cài đặt** để đổi URL/port backend, **provider/model LLM**, font chữ Việt, ngôn ngữ nguồn, ngưỡng nhận diện ảnh.
-   - Bật **Tự dịch ảnh khi cuộn** cho webtoon/lazy-load.
+3. Mở trang truyện, bấm icon extension:
+   - **Công tắc Đang bật / Đang tắt** ở trên cùng để bật/tắt toàn bộ extension (tắt = xoá overlay, dừng dịch).
+   - **Dịch trang này** để dịch; **Tự dịch ảnh khi cuộn** cho webtoon/lazy-load.
+   - Bấm **Cài đặt** để đổi URL/port backend, **provider/model/API key LLM**, font chữ Việt, ngôn ngữ nguồn, ngưỡng nhận diện ảnh.
 4. Phím tắt trên trang: giữ **Alt** = xem bản gốc; **Alt+T** = ẩn/hiện bản dịch;
    click một bong bóng (hoặc trỏ chuột) rồi **Alt+R** = dịch lại bong bóng đó.
 
