@@ -1,11 +1,12 @@
 {
   "name": "manga-translator-extension",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build"
+    "build": "tsc && vite build",
+    "smoke": "node scripts/smoke-bundle.mjs dist/assets"
   },
   "devDependencies": {
     "@crxjs/vite-plugin": "^2.0.0-beta.23",

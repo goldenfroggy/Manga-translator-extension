@@ -15,7 +15,7 @@ def health(settings: Settings = Depends(get_settings)):
         "status": "ok",
         "models_loaded": reg.list_loaded(),
         "ram": reg.ram_usage_mb(),
-        "version": "m2",
+        "version": "m3",
         "llm": {
             "configured": bool(llm.llm_api_key and llm.llm_base_url and llm.llm_model),
             "model": llm.llm_model,  # KHÔNG trả api key

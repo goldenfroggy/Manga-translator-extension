@@ -1,10 +1,18 @@
 # Cấu hình backend. API keys chỉ nằm ở .env (doc 01 §2)
+import json
+import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
+
+# Ghi đè runtime (M3, doc 02 §3 GET/PUT /settings): provider/model LLM do extension
+# chọn. CHỈ các trường KHÔNG bí mật; `llm_api_key` không bao giờ được ghi/nhận từ
+# extension — key luôn đọc từ .env (ràng buộc doc 01 §2).
+OVERRIDABLE = ("llm_base_url", "llm_model", "llm_temperature", "llm_timeout_s")
 
 
 class Settings(BaseSettings):
@@ -44,6 +52,63 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.3
 
 
+def runtime_settings_path() -> Path:
+    """File JSON ghi đè phi-bí-mật (cùng thư mục data/ — không commit)."""
+    raw = os.environ.get("MANGA_DATA_DIR")
+    return (Path(raw) if raw else BACKEND_ROOT / "data") / "settings.json"
+
+
+def runtime_overrides() -> dict[str, Any]:
+    """Các giá trị đang ghi đè .env. File thiếu/hư → {} (không chết backend)."""
+    f = runtime_settings_path()
+    if not f.exists():
+        return {}
+    try:
+        raw = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if k in OVERRIDABLE and v is not None}
+
+
+def _build_settings() -> Settings:
+    """Settings từ .env, rồi áp ghi đè runtime (file hư → bỏ qua, không chết backend)."""
+    base = Settings()
+    over = runtime_overrides()
+    if not over:
+        return base
+    # model_dump điền sẵn mọi trường (kể cả api_key từ .env) → env không ghi đè
+    data = base.model_dump()
+    data.update(over)
+    try:
+        return Settings(**data)
+    except (ValueError, TypeError):
+        # settings.json bị sửa tay sai kiểu → dùng .env, đừng làm sập backend
+        return base
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    return _build_settings()
+
+
+def save_runtime_settings(partial: dict[str, Any]) -> Settings:
+    """Ghi đè provider/model (KHÔNG nhận api_key) rồi nạp lại settings."""
+    clean = {k: v for k, v in partial.items() if k in OVERRIDABLE and v is not None}
+    merged = {**runtime_overrides(), **clean}
+    f = runtime_settings_path()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    get_settings.cache_clear()
+    return get_settings()
+
+
+def clear_runtime_settings() -> Settings:
+    """Bỏ toàn bộ ghi đè → quay lại giá trị .env."""
+    f = runtime_settings_path()
+    if f.exists():
+        f.unlink()
+    get_settings.cache_clear()
+    return get_settings()
+

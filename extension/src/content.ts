@@ -1,4 +1,18 @@
-// content.ts
+// content.ts — chạy trong trang: tìm ảnh truyện, vẽ overlay, dịch theo cuộn.
+//
+// Luồng (doc 02 §2 / doc 06 §3–§5):
+//   1. Quét <img> đủ lớn → gắn id ổn định + IntersectionObserver.
+//   2. "Dịch trang này" (popup) → dịch N ảnh đầu; "Tự dịch khi cuộn" (options)
+//      → ảnh vào gần viewport tự xếp hàng dịch.
+//   3. Mỗi ảnh: lấy bytes (page context) → service worker → backend
+//      → vẽ patch sạch + chữ Việt.
+//   4. Alt = xem gốc; Alt+T = ẩn/hiện bản dịch; Alt+R = dịch lại bong bóng
+//      đang trỏ/đang chọn (click để chọn).
+//
+// Mọi lời gọi backend đi qua service worker (content script bị CORS/mixed-content).
+
+import { DEFAULTS, MtaSettings, loadSettings, onSettingsChanged } from "./settings";
+
 console.log("Manga Translator Content Script loaded");
 
 interface RegionResult {
@@ -19,98 +33,303 @@ interface PageResult {
   regions: RegionResult[];
   patches: { bbox: [number, number, number, number]; png_b64: string }[];
   timing_ms: Record<string, number>;
-  engine: string;
+  engine: any;
   cached?: boolean;
 }
 
-// Danh sách ảnh truyện hiện có (được cập nhật liên tục)
-let mangaImages: HTMLImageElement[] = [];
-const overlayLayers = new Set<HTMLDivElement>();
-
-// Tối ưu observer để tránh spam
-let debounceTimer: ReturnType<typeof setTimeout>;
-const observer = new MutationObserver(() => {
-  clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(findMangaImages, 500);
-});
-
-observer.observe(document.body, { childList: true, subtree: true });
-
-function findMangaImages() {
-  const images = Array.from(document.querySelectorAll("img"));
-  mangaImages = images.filter((img) => {
-    const rect = img.getBoundingClientRect();
-    return rect.width >= 400 && rect.height >= 500 && img.complete && img.naturalWidth > 0;
-  });
+interface ApiError {
+  code: string;
+  message: string;
+  hint?: string;
 }
 
-// Nhận yêu cầu từ popup
-chrome.runtime.onMessage.addListener(
-  (request: any, _sender: chrome.runtime.MessageSender, sendResponse: (response?: any) => void) => {
-    if (request.action === "collectImages") {
-      findMangaImages(); // cập nhật danh sách mới nhất
-      const limit = mangaImages.slice(0, 10); // giới hạn 10 ảnh/lượt
-      Promise.all(limit.map(getBase64FromImage))
-        .then((images) => sendResponse({ images }))
-        .catch((e) => {
-          console.error("collectImages lỗi:", e);
-          sendResponse({ images: [] });
-        });
-      return true; // async
-    }
+type ApiResult<T> = { ok: true; data: T } | { ok: false; error: ApiError };
 
-    if (request.action === "renderResult") {
-      const { index, result } = request as { index: number; result: PageResult };
-      findMangaImages();
-      const img = mangaImages[index];
-      if (!img) {
-        console.warn(`renderResult: không tìm thấy ảnh ${index}`);
-        sendResponse({ ok: false });
-      } else {
-        renderOverlay(img, result);
-        sendResponse({ ok: true });
+type EntryStatus = "idle" | "queued" | "processing" | "done" | "error";
+
+interface Entry {
+  id: string;
+  img: HTMLImageElement;
+  /** src lúc tạo entry — site đổi src (lazy-load/recycle) → coi như ảnh mới. */
+  src: string;
+  status: EntryStatus;
+  result?: PageResult;
+  layer?: HTMLDivElement;
+  regionEls: Map<number, HTMLDivElement>;
+  selectedId?: number;
+  lastError?: ApiError;
+  retryAt?: number;
+  /** Vào hàng đợi do tự cuộn (hiện toast tiến trình) thay vì do popup. */
+  auto?: boolean;
+}
+
+const MAX_PER_RUN = 10; // số ảnh "Dịch trang này" xử lý mỗi lần (doc 06 §3)
+const RETRY_COOLDOWN_MS = 30_000; // backend tắt → đợi rồi mới thử lại
+const PATCH_MIN_COVER = 0.3; // tỉ lệ bbox có patch → không tô nền (bẫy 2026-11-23)
+
+let settings: MtaSettings = { ...DEFAULTS };
+
+const entries = new Map<string, Entry>();
+const imgToId = new WeakMap<HTMLImageElement, string>();
+let seq = 0;
+
+const queue: Entry[] = [];
+let pumping = false;
+let backendDownUntil = 0;
+let overlaysHidden = false;
+let hovered: { entry: Entry; id: number } | null = null;
+let sessionIds: string[] = [];
+
+// ===== Quét ảnh =====
+function qualifies(img: HTMLImageElement): boolean {
+  if (!img.isConnected) return false;
+  const r = img.getBoundingClientRect();
+  if (r.width < settings.minWidth || r.height < settings.minHeight) return false;
+  return img.complete && img.naturalWidth > 0; // ảnh thật đã nạp (lazy-load bỏ qua)
+}
+
+function scanImages(): void {
+  for (const img of Array.from(document.querySelectorAll("img"))) {
+    if (!qualifies(img)) continue;
+    const src = img.currentSrc || img.src;
+    const known = imgToId.get(img);
+    if (known) {
+      // Cùng <img> nhưng đổi ảnh (lazy-load thật/recycle) → reset entry
+      const e = entries.get(known);
+      if (e && e.src !== src) {
+        e.src = src;
+        e.result = undefined;
+        e.status = "idle";
+        e.lastError = undefined;
+        e.layer?.remove();
+        e.layer = undefined;
+        e.regionEls.clear();
+        e.selectedId = undefined;
       }
-      return true;
+      continue;
+    }
+    const id = `mta-${++seq}`;
+    imgToId.set(img, id);
+    const entry: Entry = { id, img, src, status: "idle", regionEls: new Map() };
+    entries.set(id, entry);
+    intersection.observe(img);
+    resizeObs.observe(img);
+  }
+  // Dọn entry của ảnh đã bị trang gỡ (webtoon cuộn vô hạn)
+  for (const [id, e] of entries) {
+    if (!e.img.isConnected) {
+      intersection.unobserve(e.img);
+      resizeObs.unobserve(e.img);
+      e.layer?.remove();
+      entries.delete(id);
     }
   }
+}
+
+let scanTimer: ReturnType<typeof setTimeout> | undefined;
+function scheduleScan(delay = 400): void {
+  clearTimeout(scanTimer);
+  scanTimer = setTimeout(scanImages, delay);
+}
+
+// Ảnh lười nạp: DOM đổi (thêm ảnh) hoặc src/srcset đổi (nạp xong)
+const mutations = new MutationObserver(() => scheduleScan());
+mutations.observe(document.documentElement, {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeFilter: ["src", "srcset"],
+});
+document.addEventListener("load", (ev) => {
+  if (ev.target instanceof HTMLImageElement) scheduleScan(200);
+}, true);
+
+// ===== Hàng đợi dịch (1 worker — backend cũng 1 worker, doc 07 §2) =====
+function retryable(e: Entry): boolean {
+  if (e.status === "idle" || e.status === "queued" || e.status === "processing") return true;
+  if (e.status === "done") return false;
+  // lỗi backend tắt/timeout → cho thử lại sau cooldown
+  return !!e.lastError && (e.lastError.code === "backend_off" || e.lastError.code === "timeout")
+    && Date.now() >= (e.retryAt ?? 0);
+}
+
+function enqueue(entry: Entry, auto = false): void {
+  if (!retryable(entry)) return;
+  if (entry.status === "queued" || entry.status === "processing") return;
+  if (Date.now() < backendDownUntil) return;
+  entry.status = "queued";
+  entry.auto = auto;
+  queue.push(entry);
+  void pump();
+}
+
+async function pump(): Promise<void> {
+  if (pumping) return;
+  pumping = true;
+  try {
+    while (queue.length) {
+      const entry = queue.shift()!;
+      if (!entry.img.isConnected) {
+        entry.status = "idle";
+        continue;
+      }
+      await translateEntry(entry);
+    }
+  } finally {
+    pumping = false;
+  }
+}
+
+async function translateEntry(entry: Entry): Promise<void> {
+  entry.status = "processing";
+  entry.lastError = undefined;
+  if (entry.auto) toast("Đang dịch ảnh khi cuộn…", "info", 2500);
+
+  try {
+    const payload = await imagePayload(entry.img);
+    const resp = await sendMessage<ApiResult<PageResult>>({
+      action: "processImage",
+      ...payload,
+      langSrc: settings.langSrc,
+      imageUrl: entry.img.currentSrc || entry.img.src,
+    });
+    if (!resp) {
+      entry.status = "error";
+      entry.lastError = { code: "orphan", message: "Extension vừa được nạp lại", hint: "F5 trang này rồi thử lại." };
+      toastError(entry.lastError);
+      return;
+    }
+    if (!resp.ok) {
+      entry.status = "error";
+      entry.lastError = resp.error;
+      if (resp.error.code === "backend_off" || resp.error.code === "timeout") {
+        backendDownUntil = Date.now() + RETRY_COOLDOWN_MS;
+        entry.retryAt = backendDownUntil;
+      }
+      toastError(resp.error);
+      return;
+    }
+    entry.result = resp.data;
+    entry.status = "done";
+    try {
+      renderOverlay(entry);
+    } catch (e) {
+      // Vẽ lỗi KHÔNG được coi là dịch lỗi (kết quả backend vẫn dùng được)
+      console.warn("renderOverlay lỗi:", e);
+    }
+    const nVi = resp.data.regions.filter((r) => r.vi_text).length;
+    if (nVi) {
+      if (entry.auto) toast(`Đã dịch ảnh (${nVi} bong bóng).`, "info", 2500);
+    } else if (resp.data.regions.length) {
+      const eng = resp.data.engine?.translate;
+      toast(
+        eng === "off"
+          ? "Không có bản dịch: LLM chưa cấu hình trong backend/.env (MANGA_LLM_API_KEY)."
+          : "Không có bản dịch — xem log backend (kết nối/provider).",
+        "error",
+        8000
+      );
+    } else if (entry.auto) {
+      toast("Ảnh không có chữ để dịch.", "info", 2500);
+    }
+  } catch (e: any) {
+    entry.status = "error";
+    entry.lastError = { code: "image", message: "Không lấy được dữ liệu ảnh", hint: String(e?.message || e) };
+    toastError(entry.lastError);
+  }
+}
+
+/** Bytes ảnh: ưu tiên fetch trong page (blob URL, CDN có CORS); lỗi → nhờ SW tải. */
+async function imagePayload(img: HTMLImageElement): Promise<{ imageData?: string; imageUrl?: string }> {
+  try {
+    return { imageData: await getBase64FromImage(img) };
+  } catch (e) {
+    console.warn("fetch ảnh trong page lỗi → nhờ service worker tải:", e);
+    return { imageUrl: img.currentSrc || img.src };
+  }
+}
+
+// ===== Observer =====
+const intersection = new IntersectionObserver(
+  (list) => {
+    for (const item of list) {
+      if (!item.isIntersecting) continue;
+      const id = imgToId.get(item.target as HTMLImageElement);
+      const entry = id ? entries.get(id) : undefined;
+      if (!entry) continue;
+      if (settings.autoTranslate) enqueue(entry, true);
+    }
+  },
+  { rootMargin: "400px 0px" }
 );
 
+const resizeObs = new ResizeObserver((list) => {
+  for (const item of list) {
+    const id = imgToId.get(item.target as HTMLImageElement);
+    const entry = id ? entries.get(id) : undefined;
+    if (entry?.status === "done" && entry.result) scheduleRerender(entry);
+  }
+});
+
+const rerenderTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function scheduleRerender(entry: Entry): void {
+  const old = rerenderTimers.get(entry.id);
+  if (old) clearTimeout(old);
+  rerenderTimers.set(
+    entry.id,
+    setTimeout(() => {
+      rerenderTimers.delete(entry.id);
+      if (entry.img.isConnected && entry.result) renderOverlay(entry);
+    }, 200)
+  );
+}
+
+window.addEventListener("resize", () => {
+  for (const e of entries.values()) if (e.status === "done" && e.result) scheduleRerender(e);
+});
+
 // ===== Overlay (doc 06 §4): patch sạch trước, rồi chữ Việt =====
-function renderOverlay(img: HTMLImageElement, result: PageResult) {
-  // Bọc ảnh trong wrapper relative (idempotent)
-  let wrapper = img.parentElement;
+function renderOverlay(entry: Entry): void {
+  const { img, result } = entry;
+  if (!result || !img.isConnected) return;
+
+  // Bọc ẢNH (hoặc <picture> chứa nó — không đút div vào giữa picture, làm hỏng
+  // srcset) trong wrapper relative; idempotent.
+  const anchor: HTMLElement =
+    img.parentElement?.tagName === "PICTURE" ? img.parentElement : img;
+  let wrapper = anchor.parentElement;
   if (!wrapper || !wrapper.dataset.mtaWrapper) {
     wrapper = document.createElement("div");
     wrapper.dataset.mtaWrapper = "1";
     wrapper.style.position = "relative";
-    img.parentNode?.insertBefore(wrapper, img);
-    wrapper.appendChild(img);
+    anchor.parentNode?.insertBefore(wrapper, anchor);
+    wrapper.appendChild(anchor);
   }
 
-  // Xoá layer cũ (dịch lại)
-  wrapper.querySelectorAll(".mta-layer").forEach((e) => {
-    overlayLayers.delete(e as HTMLDivElement);
-    e.remove();
-  });
+  entry.layer?.remove();
+  entry.regionEls.clear();
 
   const [origW, origH] = result.size;
-  const sx = img.clientWidth / origW; // tỉ lệ hiển thị / gốc
+  const sx = img.clientWidth / origW;
   const sy = img.clientHeight / origH;
 
+  // Neo layer đúng vị trí/kích thước ẢNH trong wrapper (wrapper có thể rộng
+  // hơn ảnh khi ảnh căn giữa → 100% sẽ lệch; dùng offsetLeft/clientWidth).
   const layer = document.createElement("div");
   layer.className = "mta-layer";
-  layer.style.position = "absolute";
-  layer.style.left = "0";
-  layer.style.top = "0";
-  layer.style.width = "100%";
-  layer.style.height = "100%";
-  layer.style.pointerEvents = "none";
-  layer.style.overflow = "hidden";
+  layer.style.cssText =
+    `position:absolute;left:${img.offsetLeft}px;top:${img.offsetTop}px;` +
+    `width:${img.clientWidth}px;height:${img.clientHeight}px;` +
+    "pointer-events:none;overflow:hidden;";
+  if (overlaysHidden) layer.style.visibility = "hidden";
   wrapper.appendChild(layer);
-  overlayLayers.add(layer);
+  entry.layer = layer;
 
-  // 1. Patch sạch đè lên vùng chữ gốc
+  // 1. Patch sạch đè lên vùng chữ gốc — TRỪ vùng không có bản dịch (LLM tắt/lỗi):
+  // xoá chữ gốc mà không thay gì sẽ để bong bóng trống, tệ hơn giữ nguyên.
+  const untranslated = result.regions.filter((r) => !r.vi_text);
   for (const patch of result.patches) {
+    if (coveredByUntranslated(patch.bbox, untranslated) >= 0.6) continue;
     const [x1, y1, x2, y2] = patch.bbox;
     const el = document.createElement("div");
     el.style.position = "absolute";
@@ -119,19 +338,16 @@ function renderOverlay(img: HTMLImageElement, result: PageResult) {
     el.style.width = `${(x2 - x1) * sx}px`;
     el.style.height = `${(y2 - y1) * sy}px`;
     el.style.backgroundSize = "100% 100%";
-
-    if (patch.png_b64) {
-      el.style.backgroundImage = `url(data:image/png;base64,${patch.png_b64})`;
-    } else {
-      // patch encode lỗi → dùng màu nền ước lượng
-      el.style.background = "#fff";
-    }
+    el.style.backgroundImage = patch.png_b64
+      ? `url(data:image/png;base64,${patch.png_b64})`
+      : "none";
+    if (!patch.png_b64) el.style.background = "#fff";
     layer.appendChild(el);
   }
 
   // 2. Chữ Việt đè lên patch
   for (const region of result.regions) {
-    if (!region.vi_text) continue; // LLM lỗi/không cấu hình → chỉ patch sạch
+    if (!region.vi_text) continue;
     const [x1, y1, x2, y2] = region.bbox;
     const el = document.createElement("div");
     el.style.position = "absolute";
@@ -142,74 +358,329 @@ function renderOverlay(img: HTMLImageElement, result: PageResult) {
     el.style.display = "flex";
     el.style.alignItems = "center";
     el.style.justifyContent = "center";
-    // Lề trong khung tính bằng px theo chiều cao bbox (padding % của CSS tính
-    // theo chiều rộng KHUNG CHỨA = cả ảnh → bbox hẹp bị bóp còn ~1px, bẫy 2026-11-23)
+    // Padding px theo chiều cao bbox — padding % của CSS tính theo chiều rộng
+    // KHUNG CHỨA (cả ảnh) → bbox hẹp bị bóp còn ~1px (bẫy 2026-11-23)
     const pad = Math.max(2, Math.min(8, (y2 - y1) * sy * 0.06));
     el.style.padding = `${pad}px`;
     el.style.boxSizing = "border-box";
     el.style.overflow = "hidden";
     el.style.textAlign = "center";
-    // Màu chữ: phải tương phản với nền bong bóng (bg_color ước lượng);
-    // nếu kém tương phản → chọn đen/trắng theo độ sáng nền
+    el.style.pointerEvents = "auto"; // click chọn bong bóng để Alt+R
+    el.style.cursor = "pointer";
+
     const bg = parseHex(region.bg_color) ?? { r: 255, g: 255, b: 255 };
     let text = parseHex(region.text_color);
     if (!text || contrast(text, bg) < 3) {
       text = luminance(bg) > 0.5 ? { r: 17, g: 17, b: 17 } : { r: 255, g: 255, b: 255 };
     }
     el.style.color = rgbToCss(text);
-    // Patch sạch đã là nền → KHÔNG vẽ hộp màu (tránh ô trắng đục chồng lên
-    // bong bóng bên cạnh). Chỉ tô khi vùng KHÔNG được patch che (encode lỗi).
-    // Lưu ý: sau khi gộp dòng, patch vẫn theo từng dòng (nhỏ hơn bbox) → phải
-    // kiểm theo DIỆN TÍCH PHỦ, không phải "có patch chứa trọn bbox" (bẫy 2026-11-23).
-    const boxArea = Math.max(1, (x2 - x1) * (y2 - y1));
-    let covered = 0;
-    for (const p of result.patches) {
-      if (!p.png_b64) continue;
-      const [px1, py1, px2, py2] = p.bbox;
-      const iw = Math.min(px2, x2) - Math.max(px1, x1);
-      const ih = Math.min(py2, y2) - Math.max(py1, y1);
-      if (iw > 0 && ih > 0) covered += iw * ih;
-    }
-    if (covered < 0.3 * boxArea) {
-      el.style.backgroundColor = rgbToCss(bg);
-    }
     el.style.lineHeight = "1.15";
-    el.style.fontFamily = "system-ui, sans-serif";
+    el.style.fontFamily = settings.fontFamily;
     el.style.fontWeight = "600";
     el.style.whiteSpace = "pre-wrap";
     el.style.wordBreak = "break-word";
+    el.style.textShadow = "none";
     el.textContent = region.vi_text;
 
-    // Phải GẮN vào DOM trước khi đo: clientHeight của node rời = 0 → vòng
-    // auto-fit không chạy và chữ phóng to bị cắt (bẫy 2026-11-22).
+    // Chỉ tô nền khi bbox KHÔNG được patch che đủ (patch theo từng dòng sau
+    // khi gộp region → phải kiểm theo DIỆN TÍCH PHỦ, bẫy 2026-11-23)
+    if (coverage(region.bbox, result.patches) < PATCH_MIN_COVER) {
+      el.style.backgroundColor = rgbToCss(bg);
+    }
+
+    // Phải GẮN vào DOM trước khi đo: clientHeight của node rời = 0 (bẫy 2026-11-22)
     layer.appendChild(el);
+    fitText(el, (y2 - y1) * sy, (x2 - x1) * sx);
 
-    // Auto-fit: bắt đầu ≤35% chiều cao / 30% chiều rộng bbox, thu dần tới khi vừa
-    let fs = Math.max(8, Math.min((y2 - y1) * sy * 0.35, (x2 - x1) * sx * 0.3));
-    el.style.fontSize = `${fs}px`;
-    while (fs > 8 && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)) {
-      fs -= 1;
-      el.style.fontSize = `${fs}px`;
-    }
-
-    // Viền vàng khi OCR tin cậy thấp (doc 06 §4)
     if (region.kind === "ocr_low") {
-      el.style.outline = "2px solid rgba(255, 200, 0, 0.8)";
+      el.style.outline = "2px solid rgba(255, 200, 0, 0.8)"; // OCR tin cậy thấp
     }
-  }
+    if (entry.selectedId === region.id) el.style.boxShadow = "0 0 0 2px #2b7cff";
 
-  console.log(`Overlay: ${result.patches.length} patch, ${result.regions.length} vùng (${result.timing_ms?.total_ms ?? "?"}ms)`);
+    el.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      selectRegion(entry, region.id);
+    });
+    el.addEventListener("mouseenter", () => {
+      hovered = { entry, id: region.id };
+    });
+
+    entry.regionEls.set(region.id, el);
+  }
 }
 
-// Phím tắt: giữ Alt = xem gốc
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Alt") overlayLayers.forEach((l) => (l.style.opacity = "0"));
+/** Tỉ lệ diện tích patch nằm trong các region KHÔNG có bản dịch. */
+function coveredByUntranslated(
+  bbox: [number, number, number, number],
+  untranslated: RegionResult[]
+): number {
+  const [x1, y1, x2, y2] = bbox;
+  const area = Math.max(1, (x2 - x1) * (y2 - y1));
+  let covered = 0;
+  for (const r of untranslated) {
+    const [rx1, ry1, rx2, ry2] = r.bbox;
+    const iw = Math.min(rx2, x2) - Math.max(rx1, x1);
+    const ih = Math.min(ry2, y2) - Math.max(ry1, y1);
+    if (iw > 0 && ih > 0) covered += iw * ih;
+  }
+  return covered / area;
+}
+
+/** Tỉ lệ diện tích bbox được patch PNG che. */
+function coverage(bbox: [number, number, number, number], patches: PageResult["patches"]): number {
+  const [x1, y1, x2, y2] = bbox;
+  const area = Math.max(1, (x2 - x1) * (y2 - y1));
+  let covered = 0;
+  for (const p of patches) {
+    if (!p.png_b64) continue;
+    const [px1, py1, px2, py2] = p.bbox;
+    const iw = Math.min(px2, x2) - Math.max(px1, x1);
+    const ih = Math.min(py2, y2) - Math.max(py1, y1);
+    if (iw > 0 && ih > 0) covered += iw * ih;
+  }
+  return covered / area;
+}
+
+/** Thu chữ cho vừa khung: bắt đầu ≤35% cao / 30% rộng rồi giảm dần tới 8px. */
+function fitText(el: HTMLElement, boxH?: number, boxW?: number): void {
+  const h = boxH ?? el.clientHeight;
+  const w = boxW ?? el.clientWidth;
+  let fs = Math.max(8, Math.min(h * 0.35, w * 0.3));
+  el.style.fontSize = `${fs}px`;
+  let guard = 0;
+  while (
+    fs > 8 &&
+    (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1) &&
+    guard++ < 200
+  ) {
+    fs -= 1;
+    el.style.fontSize = `${fs}px`;
+  }
+}
+
+function selectRegion(entry: Entry, regionId: number): void {
+  for (const [id, el] of entry.regionEls) {
+    el.style.boxShadow = id === regionId ? "0 0 0 2px #2b7cff" : "";
+  }
+  entry.selectedId = regionId;
+  const region = entry.result?.regions.find((r) => r.id === regionId);
+  if (region) toast(`Đã chọn bong bóng ${regionId} — Alt+R để dịch lại.`, "info", 2500);
+}
+
+// ===== Dịch lại 1 bong bóng (Alt+R, doc 02 §3 /pages/{id}/retranslate) =====
+async function retranslateRegion(entry: Entry, regionId: number): Promise<void> {
+  const region = entry.result?.regions.find((r) => r.id === regionId);
+  const el = entry.regionEls.get(regionId);
+  if (!region?.src_text) {
+    toast("Bong bóng này không có chữ gốc (OCR trượt) — không dịch lại được.", "error");
+    return;
+  }
+  if (el) el.style.opacity = "0.45";
+  const context = (entry.result?.regions ?? [])
+    .filter((r) => r.id !== regionId && r.src_text)
+    .map((r) => r.src_text)
+    .slice(0, 12);
+  const resp = await sendMessage<any>({
+    action: "retranslate",
+    pageId: entry.result!.page_id,
+    items: [{ id: regionId, src_text: region.src_text }],
+    context,
+    langSrc: settings.langSrc,
+  });
+  if (el) el.style.opacity = "1";
+
+  if (!resp) {
+    toast("Extension vừa được nạp lại — F5 trang rồi thử lại.", "error");
+    return;
+  }
+  if (!resp.ok) {
+    toastError(resp.error);
+    return;
+  }
+  if (resp.data?.engine === "off") {
+    toast("LLM chưa cấu hình trong backend/.env — điền MANGA_LLM_API_KEY.", "error", 6000);
+    return;
+  }
+  const item = (resp.data?.items ?? []).find((i: any) => i.id === regionId);
+  if (!item?.vi) {
+    toast("Không dịch lại được bong bóng này — xem log backend.", "error");
+    return;
+  }
+  region.vi_text = item.vi;
+  if (el) {
+    el.textContent = item.vi;
+    fitText(el);
+  }
+  toast("Đã dịch lại bong bóng.", "info", 2000);
+}
+
+// ===== Phím tắt =====
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Alt") setOverlaysHidden(true);
+  if (ev.altKey && (ev.key === "t" || ev.key === "T")) {
+    ev.preventDefault();
+    setOverlaysHidden(!overlaysHidden);
+  }
+  if (ev.altKey && (ev.key === "r" || ev.key === "R")) {
+    ev.preventDefault();
+    const target = hovered && hovered.entry.img.isConnected ? hovered : selectedTarget();
+    if (!target) {
+      toast("Trỏ/click vào một bong bóng rồi bấm Alt+R.", "info", 3000);
+      return;
+    }
+    void retranslateRegion(target.entry, target.id);
+  }
 });
-document.addEventListener("keyup", (e) => {
-  if (e.key === "Alt") overlayLayers.forEach((l) => (l.style.opacity = "1"));
+document.addEventListener("keyup", (ev) => {
+  if (ev.key === "Alt") setOverlaysHidden(false);
 });
 
-// ===== Helpers màu (so sánh tương phản chữ/nền) =====
+function selectedTarget(): { entry: Entry; id: number } | null {
+  for (const e of entries.values()) {
+    if (e.selectedId != null) return { entry: e, id: e.selectedId };
+  }
+  return null;
+}
+
+function setOverlaysHidden(hidden: boolean): void {
+  overlaysHidden = hidden;
+  for (const e of entries.values()) if (e.layer) e.layer.style.visibility = hidden ? "hidden" : "";
+}
+
+// ===== Toast nhỏ (shadow DOM để CSS trang không ảnh hưởng) =====
+let toastHost: HTMLDivElement | null = null;
+let toastTimer: number | undefined;
+
+function ensureToast(): HTMLElement {
+  if (!toastHost || !toastHost.isConnected) {
+    toastHost = document.createElement("div");
+    toastHost.style.cssText =
+      "position:fixed;right:16px;bottom:16px;z-index:2147483647;pointer-events:none;";
+    const root = toastHost.attachShadow({ mode: "open" });
+    // KHÔNG chèn <style>: CSP của trang có thể chặn style element do content
+    // script thêm vào DOM → đặt style trực tiếp qua CSSOM (luôn được phép).
+    const t = document.createElement("div");
+    t.id = "t";
+    t.style.cssText =
+      "display:none;max-width:340px;padding:9px 12px;border-radius:8px;" +
+      "background:#1f2937;color:#f9fafb;font:13px/1.4 system-ui,sans-serif;" +
+      "box-shadow:0 6px 24px rgba(0,0,0,.35);white-space:pre-wrap";
+    root.appendChild(t);
+    document.documentElement.appendChild(toastHost);
+  }
+  return toastHost.shadowRoot!.getElementById("t") as HTMLElement;
+}
+
+function toast(msg: string, kind: "info" | "error", ms = 4000): void {
+  try {
+    const el = ensureToast();
+    el.textContent = msg;
+    el.style.background = kind === "error" ? "#7f1d1d" : "#1f2937";
+    el.style.display = "block";
+    clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      el.style.display = "none";
+    }, ms);
+  } catch {
+    console.log("[Manga Translator]", msg);
+  }
+}
+
+function toastError(err: ApiError | undefined): void {
+  if (!err) return;
+  toast(`${err.message}${err.hint ? `\n${err.hint}` : ""}`, "error", 8000);
+}
+
+// ===== Giao tiếp service worker (guard context đã bị reload) =====
+function sendMessage<T>(msg: any): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    if (!chrome.runtime?.id) {
+      resolve(undefined);
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage(msg, (r) => {
+        if (chrome.runtime.lastError) {
+          console.warn("sendMessage:", chrome.runtime.lastError.message);
+          resolve(undefined);
+        } else {
+          resolve(r as T);
+        }
+      });
+    } catch (e) {
+      console.warn("sendMessage ném lỗi (context reload?):", e);
+      resolve(undefined);
+    }
+  });
+}
+
+function snapshot() {
+  const list = sessionIds.map((id) => entries.get(id)).filter((e): e is Entry => !!e);
+  const all = [...entries.values()].filter((e) => e.img.isConnected);
+  const busy = pumping || queue.length > 0;
+  const lastErr = all.find((e) => e.lastError)?.lastError;
+  return {
+    total: all.length,
+    done: all.filter((e) => e.status === "done").length,
+    sessionTotal: sessionIds.length,
+    sessionDone: list.filter((e) => e.status === "done").length,
+    sessionFailed: list.filter((e) => e.status === "error").length,
+    busy,
+    active: sessionIds.length > 0 && (busy || list.some((e) => e.status === "queued" || e.status === "processing")),
+    lastError: lastErr ? { code: lastErr.code, message: lastErr.message, hint: lastErr.hint } : null,
+  };
+}
+
+/** Dịch N ảnh đầu (theo thứ tự trong DOM = thứ tự đọc). */
+function translatePage(limit = MAX_PER_RUN): number {
+  scanImages();
+  const targets = [...entries.values()]
+    .filter((e) => e.img.isConnected && e.status !== "done" && retryable(e))
+    .sort((a, b) => (a.img.compareDocumentPosition(b.img) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
+    .slice(0, limit);
+  sessionIds = targets.map((e) => e.id);
+  for (const e of targets) enqueue(e);
+  return targets.length;
+}
+
+function clearOverlays(): void {
+  for (const e of entries.values()) {
+    e.layer?.remove();
+    e.layer = undefined;
+    e.regionEls.clear();
+    e.status = "idle";
+    e.result = undefined;
+    e.selectedId = undefined;
+  }
+  sessionIds = [];
+  queue.length = 0;
+}
+
+// ===== Message từ popup =====
+try {
+  chrome.runtime.onMessage.addListener((request: any, _sender, sendResponse: (r?: any) => void) => {
+    if (request.action === "translatePage") {
+      const n = translatePage(request.limit ?? MAX_PER_RUN);
+      sendResponse({ ok: true, queued: n, status: snapshot() });
+      return false;
+    }
+    if (request.action === "getStatus") {
+      sendResponse(snapshot());
+      return false;
+    }
+    if (request.action === "clearOverlays") {
+      clearOverlays();
+      sendResponse({ ok: true });
+      return false;
+    }
+    return false;
+  });
+} catch (e) {
+  console.warn("Không đăng ký được listener (extension vừa reload?) — F5 trang:", e);
+}
+
+// ===== Helpers màu =====
 function parseHex(h: string | null): { r: number; g: number; b: number } | null {
   if (!h || !h.startsWith("#")) return null;
   const n = parseInt(h.slice(1), 16);
@@ -221,10 +692,7 @@ function luminance(c: { r: number; g: number; b: number }): number {
   return (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
 }
 
-function contrast(
-  a: { r: number; g: number; b: number },
-  b: { r: number; g: number; b: number }
-): number {
+function contrast(a: { r: number; g: number; b: number }, b: { r: number; g: number; b: number }): number {
   const la = luminance(a);
   const lb = luminance(b);
   return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
@@ -234,14 +702,50 @@ function rgbToCss(c: { r: number; g: number; b: number }): string {
   return `rgb(${c.r},${c.g},${c.b})`;
 }
 
-// Helper: Convert image to Base64
-async function getBase64FromImage(imgElement: HTMLImageElement): Promise<string> {
-  const response = await fetch(imgElement.src);
+async function getBase64FromImage(img: HTMLImageElement): Promise<string> {
+  const url = img.currentSrc || img.src;
+  if (!url) throw new Error("Ảnh không có src");
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`fetch ảnh ${response.status}`);
   const blob = await response.blob();
-  return new Promise((resolve, reject) => {
+  if (!blob.size) throw new Error("Ảnh rỗng (CORS?)");
+  return await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = () => resolve(reader.result as string);
-    reader.onerror = reject;
+    reader.onerror = () => reject(reader.error ?? new Error("FileReader lỗi"));
     reader.readAsDataURL(blob);
   });
 }
+
+// ===== Khởi động: nạp settings rồi quét =====
+void (async () => {
+  settings = await loadSettings();
+  onSettingsChanged((s) => {
+    settings = s;
+    scheduleScan(100);
+    if (s.autoTranslate) {
+      // Bật tự dịch → xử lý ngay ảnh đang trong tầm nhìn
+      for (const e of entries.values()) {
+        const r = e.img.getBoundingClientRect();
+        if (r.top < innerHeight + 400 && r.bottom > -400) enqueue(e, true);
+      }
+    }
+  });
+  scanImages();
+  if (settings.autoTranslate) {
+    for (const e of entries.values()) {
+      const r = e.img.getBoundingClientRect();
+      if (r.top < innerHeight + 400 && r.bottom > -400) enqueue(e, true);
+    }
+  }
+})();
+
+// Backend tắt rồi bật lại: IntersectionObserver không bắn lại cho ảnh đứng yên
+// → tự thử lại ảnh đang gần màn hình mỗi 15s (khi đã hết cooldown).
+setInterval(() => {
+  if (!settings.autoTranslate || Date.now() < backendDownUntil) return;
+  for (const e of entries.values()) {
+    const r = e.img.getBoundingClientRect();
+    if (r.top < innerHeight + 400 && r.bottom > -400 && retryable(e)) enqueue(e, true);
+  }
+}, 15_000);

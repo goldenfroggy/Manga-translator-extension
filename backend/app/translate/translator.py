@@ -7,7 +7,7 @@ Nguyên tắc:
   vùng đó để `vi_text` rỗng + flag (trang KHÔNG chết — doc 02 §6).
 - Chỉ gửi TEXT — ảnh không rời máy (ràng buộc riêng tư).
 - Cache riêng cho tầng dịch theo `sha256(texts) + lang + trans_ver`
-  (prompt_ver + model + idioms — doc 04 §7); cache-trang M1 giữ nguyên.
+  (prompt_ver + provider/model + idioms — doc 04 §7); cache-trang M1 giữ nguyên.
 
 `translate_result()` làm việc trực tiếp trên dict JSON của đáp án (không phải
 PageResult) để dùng lại được cả cho kết quả cache-trang lẫn kết quả mới.
@@ -88,7 +88,12 @@ class PageTranslator:
         result["engine"]["translate"] = "failed"  # sẽ bị ghi đè khi thành công
 
         srcs = [{"id": r["id"], "src": r["src_text"]} for r in todo]
-        trans_ver = f"{PROMPT_VER}+{self.settings.llm_model}+{idioms_version(self.settings.data_dir)}"
+        # Provider (base_url + model) nằm trong cache key: đổi provider/model qua
+        # Options phải dịch lại, không được trả bản dịch của cấu hình cũ.
+        provider_key = hashlib.sha256(
+            f"{self.settings.llm_base_url}|{self.settings.llm_model}".encode("utf-8")
+        ).hexdigest()[:12]
+        trans_ver = f"{PROMPT_VER}+{provider_key}+{idioms_version(self.settings.data_dir)}"
         key = self._src_hash(srcs, lang, trans_ver)
 
         cached = get_translation(key, lang, trans_ver)
@@ -104,6 +109,18 @@ class PageTranslator:
 
         result["timing_ms"]["translate"] = round((time.perf_counter() - t0) * 1000)
 
+    def retranslate(self, srcs: list[dict], lang: str = "en",
+                    context: list[str] | None = None) -> dict[str, str]:
+        """Dịch lại một/vài bong bóng (M3, doc 02 §3 `/pages/{id}/retranslate`).
+
+        KHÔNG đọc/ghi cache trang: người dùng bấm "dịch lại" nghĩa là muốn bản
+        MỚI (khác bản đang hiện). Ghi cache ở đây sẽ làm đường dịch cả trang
+        (không có ngữ cảnh) nhận nhầm bản dịch 1-bong-bóng → bỏ hẳn.
+        """
+        if not srcs or not self.configured:
+            return {}
+        return self._request_vi(srcs, lang, context=context) or {}
+
     # ------ nội bộ ---------------------------------------------------------------------
 
     @staticmethod
@@ -112,14 +129,15 @@ class PageTranslator:
                           ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
-    def _request_vi(self, srcs: list[dict], lang: str) -> dict[str, str] | None:
+    def _request_vi(self, srcs: list[dict], lang: str,
+                    context: list[str] | None = None) -> dict[str, str] | None:
         """Dịch toàn trang: full-page 1 request → thiếu/lỗi thì chia lô fallback.
 
         Trả map id→vi (thiếu vài id nếu cả full lẫn chia lô đều không dịch được)
         hoặc None khi không dịch được gì.
         """
         wanted = {str(r["id"]) for r in srcs}
-        items = self._translate_batch(srcs, lang)
+        items = self._translate_batch(srcs, lang, context=context)
         if wanted.issubset(items):
             return items
 
@@ -129,10 +147,12 @@ class PageTranslator:
             log.warning("LLM full-page thiếu %d/%d vùng → chia lô %d",
                         len(missing), len(srcs), _MAX_BATCH)
             for i in range(0, len(missing), _MAX_BATCH):
-                items.update(self._translate_batch(missing[i:i + _MAX_BATCH], lang))
+                items.update(self._translate_batch(missing[i:i + _MAX_BATCH], lang,
+                                                   context=context))
         return items or None
 
-    def _translate_batch(self, srcs: list[dict], lang: str) -> dict[str, str]:
+    def _translate_batch(self, srcs: list[dict], lang: str,
+                         context: list[str] | None = None) -> dict[str, str]:
         """1 lô = 1 request + retry nhắc-định-dạng 1 lần. LLM lỗi sẵn (mạng/quota
         429/5xx) → trả {} ngay, tầng `_request_vi` thử fallback chia lô."""
         wanted = {str(r["id"]) for r in srcs}
@@ -140,7 +160,8 @@ class PageTranslator:
         for attempt in range(2):
             try:
                 text = self._provider.chat(
-                    build_messages(srcs, lang, self._idioms, retry=(attempt == 1)))
+                    build_messages(srcs, lang, self._idioms, retry=(attempt == 1),
+                                   context=context))
             except LLMError as exc:
                 self._last_err = str(exc)[:200]
                 log.warning("LLM lỗi (%d vùng): %s", len(srcs), self._last_err)

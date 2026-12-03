@@ -12,6 +12,9 @@ M2 (dịch, doc 04 §2): tầng dịch chạy SAU khi có trang (cache-trang hay
 cache-trang M1 giữ nguyên (pipeline_ver = m1-rapidocr, không chứa vi_text).
 Vi_text có cache riêng theo `sha256(texts) + lang + trans_ver`. LLM chưa cấu
 hình (.env trống) hoặc lỗi → vi_text rỗng + engine flag, trang vẫn trả 200.
+
+M3 (doc 02 §3): `POST /pages/{page_id}/retranslate` — dịch lại 1 vài bong bóng
+(Alt+R ở extension); chỉ gọi LLM, không chạy lại OCR/inpaint, không dùng cache.
 """
 from __future__ import annotations
 
@@ -38,10 +41,38 @@ _pipeline = PagePipeline()
 _translator = PageTranslator()
 
 
+def reset_translator() -> None:
+    """Tạo lại PageTranslator sau khi đổi provider/model (PUT /settings).
+
+    PageTranslator giữ settings + provider tại lúc khởi tạo; không tạo lại thì
+    lần dịch sau vẫn dùng model cũ.
+    """
+    global _translator
+    _translator = PageTranslator()
+
+
 class _ChapterReq(BaseModel):
     series: str
     chapter: str | None = None
     url: str | None = None
+
+
+class _RetranslateItem(BaseModel):
+    id: int
+    src_text: str
+
+
+class _RetranslateReq(BaseModel):
+    """Body cho `POST /pages/{page_id}/retranslate` (doc 02 §3).
+
+    `items`: các bong bóng cần dịch lại (id + text gốc OCR).
+    `context`: (tuỳ chọn) text các bong bóng khác trên trang — chỉ để LLM hiểu
+    ngữ cảnh, không dịch. Extension gửi tối đa ~10 câu gần nhất.
+    """
+
+    items: list[_RetranslateItem]
+    lang_src: str = "en"
+    context: list[str] | None = None
 
 
 def _decode_image(data: bytes) -> np.ndarray:
@@ -183,6 +214,30 @@ def _pipeline_response(page_id: str, img: np.ndarray, settings: Settings, lang_s
 
     # Trả về b64 — nạp lại từ đĩa (cùng code path với cache hit để tự kiểm chứng)
     return _load_from_cache(page_id, result, settings.cache_dir / rel)
+
+
+@router.post("/pages/{page_id}/retranslate")
+def retranslate_page(page_id: str, req: _RetranslateReq):
+    """Dịch lại 1 vài bong bóng (M3, doc 02 §3 / doc 06 §4 Alt+R).
+
+    Không chạy lại OCR/inpaint — chỉ gọi LLM cho đúng các `src_text` gửi lên.
+    `page_id` chỉ để log/đối chiếu; text do client gửi (đã có từ kết quả
+    `/pages/process`). LLM chưa cấu hình/lỗi → 200 với `items` rỗng + `engine`
+    flag, để extension báo lỗi thân thiện thay vì trang chết.
+    """
+    srcs = [{"id": it.id, "src": it.src_text} for it in req.items if it.src_text.strip()]
+    if not srcs:
+        return {"page_id": page_id, "items": [], "engine": "none"}
+    if not _translator.configured:
+        return {"page_id": page_id, "items": [], "engine": "off"}
+
+    ctx = [c for c in (req.context or []) if c and c.strip()][:12]
+    items = _translator.retranslate(srcs, req.lang_src, context=ctx or None)
+    return {
+        "page_id": page_id,
+        "items": [{"id": int(k), "vi": v} for k, v in items.items()],
+        "engine": "llm" if items else "failed",
+    }
 
 
 @router.post("/chapters")

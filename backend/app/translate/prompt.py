@@ -74,22 +74,33 @@ def idioms_hints(srcs: list[dict], idioms: list[dict]) -> str:
     return "[GỢI_Ý_THÀNH_NGỮ]\n" + "\n".join(hints)
 
 
-def build_user_prompt(srcs: list[dict], lang: str, idioms: list[dict]) -> str:
-    """User prompt: thu các vùng chữ (theo thứ tự đọc) + gợi ý thành ngữ."""
+def build_user_prompt(srcs: list[dict], lang: str, idioms: list[dict],
+                      context: list[str] | None = None) -> str:
+    """User prompt: thu các vùng chữ (theo thứ tự đọc) + gợi ý thành ngữ.
+
+    `context` (M3, dịch lại 1 bong bóng): các câu khác trên trang — CHỈ để LLM
+    hiểu ngữ cảnh, không trả bản dịch cho chúng. Đường dịch cả trang không
+    truyền tham số này nên prompt/cache của trang giữ nguyên.
+    """
     parts = []
     hint = idioms_hints(srcs, idioms)
     if hint:
         parts.append(hint)
+    if context:
+        ctx = [f'"{c}"' for c in context if c and c.strip()]
+        if ctx:
+            parts.append("[NGỮ_CẢNH_TRANG]\n" + "\n".join(ctx))
     lines = [f'{r["id"]}: "{r["src"]}"' for r in srcs]
     parts.append("[TRANG_HIỆN_TẠI]\n" + "\n".join(lines))
     return "\n\n".join(parts)
 
 
-def build_messages(srcs: list[dict], lang: str, idioms: list[dict], retry: bool = False) -> list[dict]:
+def build_messages(srcs: list[dict], lang: str, idioms: list[dict], retry: bool = False,
+                   context: list[str] | None = None) -> list[dict]:
     if lang not in _SRC_NAME:  # M2 mới hỗ trợ en (ja là M7)
         lang = "en"
     system = _SYSTEM
-    user = build_user_prompt(srcs, lang, idioms)
+    user = build_user_prompt(srcs, lang, idioms, context=context)
     if retry:
         system += "\n" + _RETRY.format(n=len(srcs))
     return [{"role": "system", "content": system},
