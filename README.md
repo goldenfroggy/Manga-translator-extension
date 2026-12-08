@@ -38,9 +38,10 @@ không cần restart backend); nút **Dùng lại backend/.env** xoá ghi đè.
 3. Mở trang truyện, bấm icon extension:
    - **Công tắc Đang bật / Đang tắt** ở trên cùng để bật/tắt toàn bộ extension (tắt = xoá overlay, dừng dịch).
    - **Dịch trang này** để dịch; **Tự dịch ảnh khi cuộn** cho webtoon/lazy-load.
-   - Bấm **Cài đặt** để đổi URL/port backend, **provider/model/API key LLM**, font chữ Việt, ngôn ngữ nguồn, ngưỡng nhận diện ảnh.
-4. Phím tắt trên trang: giữ **Alt** = xem bản gốc; **Alt+T** = ẩn/hiện bản dịch;
-   click một bong bóng (hoặc trỏ chuột) rồi **Alt+R** = dịch lại bong bóng đó.
+   - Bấm **Cài đặt** để đổi URL/port backend, **provider/model/API key LLM**, font chữ Việt, ngôn ngữ nguồn, ngưỡng nhận diện ảnh, **phím tắt**.
+4. Phím tắt trên trang (mặc định, sửa được ở **Cài đặt → Phím tắt**): giữ **Alt** = xem bản gốc;
+   **Alt+T** = ẩn/hiện bản dịch; click một bong bóng (hoặc trỏ chuột) rồi **Alt+R** = dịch lại bong bóng đó.
+   Tổ hợp tự đặt phải có ít nhất một phím Ctrl/Alt/Shift/Meta (hoặc F1–F12).
 
 Backend phải chạy trước; extension báo lỗi kèm hướng dẫn khi backend tắt hoặc sai port.
 

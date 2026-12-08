@@ -6,12 +6,20 @@
 //      → ảnh vào gần viewport tự xếp hàng dịch.
 //   3. Mỗi ảnh: lấy bytes (page context) → service worker → backend
 //      → vẽ patch sạch + chữ Việt.
-//   4. Alt = xem gốc; Alt+T = ẩn/hiện bản dịch; Alt+R = dịch lại bong bóng
-//      đang trỏ/đang chọn (click để chọn).
+//   4. Giữ phím cấu hình (mặc định Alt) = xem gốc; phím tắt ẩn/hiện bản dịch và
+//      dịch lại bong bóng đang trỏ/đang chọn (click để chọn) sửa được ở Cài đặt.
 //
 // Mọi lời gọi backend đi qua service worker (content script bị CORS/mixed-content).
 
-import { DEFAULTS, MtaSettings, loadSettings, onSettingsChanged } from "./settings";
+import {
+  DEFAULTS,
+  MtaSettings,
+  isHoldKey,
+  loadSettings,
+  matchShortcut,
+  onSettingsChanged,
+  parseShortcut,
+} from "./settings";
 
 console.log("Manga Translator Content Script loaded");
 
@@ -68,6 +76,15 @@ const RETRY_COOLDOWN_MS = 30_000; // backend tắt → đợi rồi mới thử 
 const PATCH_MIN_COVER = 0.3; // tỉ lệ bbox có patch → không tô nền (bẫy 2026-11-23)
 
 let settings: MtaSettings = { ...DEFAULTS };
+let toggleShortcut = parseShortcut(settings.shortcuts.toggle)!;
+let retranslateShortcut = parseShortcut(settings.shortcuts.retranslate)!;
+
+/** Nạp lại phím tắt sau khi settings đổi (options lưu). */
+function applyShortcuts(s: MtaSettings): void {
+  toggleShortcut = parseShortcut(s.shortcuts.toggle) ?? parseShortcut(DEFAULTS.shortcuts.toggle)!;
+  retranslateShortcut =
+    parseShortcut(s.shortcuts.retranslate) ?? parseShortcut(DEFAULTS.shortcuts.retranslate)!;
+}
 
 const entries = new Map<string, Entry>();
 const imgToId = new WeakMap<HTMLImageElement, string>();
@@ -482,7 +499,7 @@ function selectRegion(entry: Entry, regionId: number): void {
   }
   entry.selectedId = regionId;
   const region = entry.result?.regions.find((r) => r.id === regionId);
-  if (region) toast(`Đã chọn bong bóng ${regionId} — Alt+R để dịch lại.`, "info", 2500);
+  if (region) toast(`Đã chọn bong bóng ${regionId} — ${settings.shortcuts.retranslate} để dịch lại.`, "info", 2500);
 }
 
 // ===== Dịch lại 1 bong bóng (Alt+R, doc 02 §3 /pages/{id}/retranslate) =====
@@ -533,26 +550,32 @@ async function retranslateRegion(entry: Entry, regionId: number): Promise<void> 
   toast("Đã dịch lại bong bóng.", "info", 2000);
 }
 
-// ===== Phím tắt =====
+// ===== Phím tắt (sửa được ở Cài đặt → Phím tắt) =====
 document.addEventListener("keydown", (ev) => {
   if (!settings.enabled) return;
-  if (ev.key === "Alt") setOverlaysHidden(true);
-  if (ev.altKey && (ev.key === "t" || ev.key === "T")) {
+  if (isHoldKey(ev, settings.shortcuts.holdOriginal)) setOverlaysHidden(true);
+  if (ev.repeat) return; // giữ phím không lặp hành động (tránh spam retranslate)
+  if (matchShortcut(ev, toggleShortcut)) {
     ev.preventDefault();
     setOverlaysHidden(!overlaysHidden);
+    return;
   }
-  if (ev.altKey && (ev.key === "r" || ev.key === "R")) {
+  if (matchShortcut(ev, retranslateShortcut)) {
     ev.preventDefault();
     const target = hovered && hovered.entry.img.isConnected ? hovered : selectedTarget();
     if (!target) {
-      toast("Trỏ/click vào một bong bóng rồi bấm Alt+R.", "info", 3000);
+      toast(
+        `Trỏ/click vào một bong bóng rồi bấm ${settings.shortcuts.retranslate}.`,
+        "info",
+        3000
+      );
       return;
     }
     void retranslateRegion(target.entry, target.id);
   }
 });
 document.addEventListener("keyup", (ev) => {
-  if (ev.key === "Alt") setOverlaysHidden(false);
+  if (isHoldKey(ev, settings.shortcuts.holdOriginal)) setOverlaysHidden(false);
 });
 
 function selectedTarget(): { entry: Entry; id: number } | null {
@@ -749,9 +772,11 @@ function enqueueVisible(auto = true): void {
 
 void (async () => {
   settings = await loadSettings();
+  applyShortcuts(settings);
   onSettingsChanged((s) => {
     const wasEnabled = settings.enabled;
     settings = s;
+    applyShortcuts(s);
     if (!s.enabled) {
       // Tắt extension: bỏ overlay + hàng đợi; request đang chạy sẽ tự bỏ kết quả.
       clearOverlays();

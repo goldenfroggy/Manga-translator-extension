@@ -1,12 +1,23 @@
-// options.ts — trang Cài đặt: backend URL/port, provider/model LLM, ngôn ngữ,
-// font, tự dịch, ngưỡng ảnh.
+// options.ts — trang Cài đặt: backend URL/port, provider/model LLM, API key,
+// ngôn ngữ, font, tự dịch, ngưỡng ảnh, phím tắt.
 //
 // Provider/model LLM KHÔNG lưu ở chrome.storage: backend là nguồn sự thật
 // (`GET/PUT /settings`, doc 02 §3). Trang này đọc/ghi qua service worker; API key
-// chỉ nằm ở `backend/.env` nên không có ô nhập key (doc 01 §2).
+// chỉ gửi 1 lần tới backend rồi xoá khỏi ô nhập (không lưu trong extension).
 /// <reference types="chrome"/>
 
-import { MtaSettings, loadSettings, normalizeBackendUrl, resetSettings, saveSettings } from "./settings";
+import {
+  DEFAULT_SHORTCUTS,
+  MtaSettings,
+  ModifierName,
+  formatShortcut,
+  loadSettings,
+  normalizeBackendUrl,
+  parseShortcut,
+  resetSettings,
+  saveSettings,
+  shortcutFromEvent,
+} from "./settings";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -17,6 +28,11 @@ const autoEl = $<HTMLInputElement>("autoTranslate");
 const minWEl = $<HTMLInputElement>("minWidth");
 const minHEl = $<HTMLInputElement>("minHeight");
 const statusEl = $<HTMLDivElement>("status");
+
+const shortcutToggleEl = $<HTMLInputElement>("shortcutToggle");
+const shortcutRetranslateEl = $<HTMLInputElement>("shortcutRetranslate");
+const shortcutHoldEl = $<HTMLSelectElement>("shortcutHold");
+const shortcutStatusEl = $<HTMLDivElement>("shortcutStatus");
 
 const llmProviderEl = $<HTMLSelectElement>("llmProvider");
 const llmBaseUrlEl = $<HTMLInputElement>("llmBaseUrl");
@@ -63,6 +79,11 @@ function setLlmStatus(text: string, kind: "ok" | "err" | "info"): void {
   llmStatusEl.className = `hint ${kind}`;
 }
 
+function setShortcutStatus(text: string, kind: "ok" | "err" | "info"): void {
+  shortcutStatusEl.textContent = text;
+  shortcutStatusEl.className = `hint ${kind}`;
+}
+
 /** Gửi message tới service worker, trả undefined nếu SW không phản hồi. */
 function send(msg: unknown): Promise<any> {
   return new Promise((resolve) => {
@@ -80,6 +101,15 @@ function fill(s: MtaSettings): void {
   autoEl.checked = s.autoTranslate;
   minWEl.value = String(s.minWidth);
   minHEl.value = String(s.minHeight);
+  shortcutToggleEl.value = s.shortcuts.toggle;
+  shortcutRetranslateEl.value = s.shortcuts.retranslate;
+  shortcutHoldEl.value = s.shortcuts.holdOriginal;
+}
+
+/** Đọc lại chuỗi phím tắt từ input, sai/trống → mặc định. */
+function readShortcut(input: HTMLInputElement, fallback: string): string {
+  const parsed = parseShortcut(input.value);
+  return parsed && parsed.key ? formatShortcut(parsed) : fallback;
 }
 
 function read(): Partial<MtaSettings> {
@@ -90,14 +120,96 @@ function read(): Partial<MtaSettings> {
     autoTranslate: autoEl.checked,
     minWidth: parseInt(minWEl.value, 10),
     minHeight: parseInt(minHEl.value, 10),
+    shortcuts: {
+      toggle: readShortcut(shortcutToggleEl, DEFAULT_SHORTCUTS.toggle),
+      retranslate: readShortcut(shortcutRetranslateEl, DEFAULT_SHORTCUTS.retranslate),
+      holdOriginal: shortcutHoldEl.value as ModifierName,
+    },
   };
 }
 
-async function save(announce = true): Promise<MtaSettings> {
-  const s = await saveSettings(read());
+async function save(announce = true): Promise<MtaSettings | null> {
+  const patch = read();
+  if (patch.shortcuts && patch.shortcuts.toggle === patch.shortcuts.retranslate) {
+    setShortcutStatus(
+      "Phím ẩn/hiện bản dịch và phím dịch lại bong bóng không được trùng nhau — chọn tổ hợp khác.",
+      "err"
+    );
+    if (announce) setStatus("Chưa lưu: hai phím tắt đang trùng nhau.", "err");
+    return null;
+  }
+  const s = await saveSettings(patch);
   fill(s); // hiện lại giá trị đã chuẩn hoá
   if (announce) setStatus("Đã lưu cài đặt.", "ok");
   return s;
+}
+
+// ===== Ghi phím tắt: bấm vào ô → nhấn tổ hợp =====
+const RECORD_HINT = "Nhấn tổ hợp phím…";
+let recordingInput: HTMLInputElement | null = null;
+let recordPrevious = "";
+
+function stopRecording(restore: boolean): void {
+  if (!recordingInput) return;
+  const input = recordingInput;
+  recordingInput = null;
+  input.classList.remove("recording");
+  if (restore) input.value = recordPrevious;
+}
+
+function startRecording(input: HTMLInputElement): void {
+  if (recordingInput === input) return;
+  stopRecording(true);
+  recordingInput = input;
+  recordPrevious = input.value;
+  input.classList.add("recording");
+  input.value = RECORD_HINT;
+  setShortcutStatus("Đang ghi phím — nhấn tổ hợp (Esc để huỷ).", "info");
+}
+
+function setupShortcutInput(
+  input: HTMLInputElement,
+  label: string,
+  fallback: string,
+  resetBtn: HTMLButtonElement
+): void {
+  input.addEventListener("click", () => startRecording(input));
+  input.addEventListener("blur", () => stopRecording(true));
+  input.addEventListener("keydown", (ev) => {
+    if (recordingInput !== input) return;
+    // Tab trơn = rời ô, không phải phím tắt (tránh kẹt bàn phím)
+    if (ev.key === "Tab" && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
+      stopRecording(true);
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.key === "Escape") {
+      stopRecording(true);
+      input.blur();
+      setShortcutStatus("Đã huỷ ghi phím.", "info");
+      return;
+    }
+    // Bỏ qua khi chỉ mới nhấn phím bổ trợ (Alt/Ctrl/Shift/Meta)
+    if (ev.key === "Alt" || ev.key === "Control" || ev.key === "Shift" || ev.key === "Meta") return;
+    const combo = shortcutFromEvent(ev);
+    if (!combo) {
+      setShortcutStatus(
+        "Tổ hợp cần ít nhất một phím Ctrl/Alt/Shift/Meta và một phím khác (hoặc phím F1–F12).",
+        "err"
+      );
+      return;
+    }
+    stopRecording(false);
+    input.value = combo;
+    input.blur();
+    setShortcutStatus(`Đã ghi ${label}: ${combo}. Bấm Lưu để áp dụng.`, "ok");
+  });
+  resetBtn.addEventListener("click", () => {
+    stopRecording(true);
+    input.value = fallback;
+    setShortcutStatus(`${label}: đặt lại ${fallback}. Bấm Lưu để áp dụng.`, "ok");
+  });
 }
 
 function detectProvider(baseUrl: string): string {
@@ -285,6 +397,7 @@ async function resetLlm(): Promise<void> {
 
 async function testConnection(): Promise<void> {
   const s = await save(false);
+  if (!s) return; // phím tắt trùng nhau → chưa lưu
   setStatus(`Đang kiểm tra ${s.backendUrl} …`, "info");
   const h = await send({ action: "checkBackend" });
   if (!h) {
@@ -311,11 +424,23 @@ llmProviderEl.addEventListener("change", () => {
   populateModels([]); // danh sách model cũ không còn đúng provider
 });
 
-$<HTMLButtonElement>("llmSave").addEventListener("click", () => void saveLlm());
-$<HTMLButtonElement>("llmFetchModels").addEventListener("click", () => void fetchModels());
+$<HTMLButtonElement>("llmSave").addEventListener("click", () => void saveLlm());$<HTMLButtonElement>("llmFetchModels").addEventListener("click", () => void fetchModels());
 $<HTMLButtonElement>("llmSaveKey").addEventListener("click", () => void saveKey());
 $<HTMLButtonElement>("llmClearKey").addEventListener("click", () => void clearKey());
 $<HTMLButtonElement>("llmReset").addEventListener("click", () => void resetLlm());
+
+setupShortcutInput(
+  shortcutToggleEl,
+  "Ẩn/hiện bản dịch",
+  DEFAULT_SHORTCUTS.toggle,
+  $<HTMLButtonElement>("shortcutToggleReset")
+);
+setupShortcutInput(
+  shortcutRetranslateEl,
+  "Dịch lại bong bóng",
+  DEFAULT_SHORTCUTS.retranslate,
+  $<HTMLButtonElement>("shortcutRetranslateReset")
+);
 
 $<HTMLButtonElement>("save").addEventListener("click", async () => {
   await save();
