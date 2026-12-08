@@ -29,13 +29,18 @@
       legend { font-weight: 600; padding: 0 6px; }
       .actions { display: flex; gap: 8px; margin-top: 22px; flex-wrap: wrap; }
       code { background: #f3f4f6; padding: 1px 4px; border-radius: 3px; }
+      .shortcut-input { cursor: pointer; background: #fff; }
+      .shortcut-input.recording { border-color: #2563eb; box-shadow: 0 0 0 2px #bfdbfe; }
+      #shortcutStatus { white-space: pre-wrap; }
+      #shortcutStatus.ok { color: #15803d; }
+      #shortcutStatus.err { color: #b91c1c; }
     </style>
   </head>
   <body>
     <h1>Cài đặt Manga Translator</h1>
     <p class="hint">
       Ảnh truyện <b>không rời máy</b> — chỉ văn bản (text bong bóng) được gửi tới LLM.
-      Khoá API chỉ nằm trong <code>backend/.env</code>, extension không bao giờ thấy.
+      Khoá API chỉ lưu ở backend (<code>backend/.env</code> hoặc <code>backend/data/secrets.json</code>), extension không lưu khoá.
     </p>
 
     <fieldset>
@@ -46,6 +51,37 @@
         Mặc định <code>http://127.0.0.1:8791</code>. Đổi khi backend chạy port khác
         (sửa <code>MANGA_PORT</code> trong <code>backend/.env</code>). Chỉ dùng 127.0.0.1/localhost.
       </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Phím tắt</legend>
+      <div class="hint">
+        Bấm vào ô rồi nhấn tổ hợp phím muốn dùng (Esc để huỷ). Tổ hợp phải có ít nhất
+        một phím Ctrl/Alt/Shift/Meta — tránh trùng phím gõ văn bản. Bấm <b>Lưu</b> để áp dụng.
+      </div>
+
+      <label for="shortcutToggle">Ẩn / hiện bản dịch</label>
+      <div class="model-row">
+        <input type="text" id="shortcutToggle" class="shortcut-input" readonly spellcheck="false" title="Bấm vào ô rồi nhấn tổ hợp phím" />
+        <button type="button" id="shortcutToggleReset">Mặc định</button>
+      </div>
+
+      <label for="shortcutRetranslate">Dịch lại bong bóng đang trỏ / đang chọn</label>
+      <div class="model-row">
+        <input type="text" id="shortcutRetranslate" class="shortcut-input" readonly spellcheck="false" title="Bấm vào ô rồi nhấn tổ hợp phím" />
+        <button type="button" id="shortcutRetranslateReset">Mặc định</button>
+      </div>
+
+      <label for="shortcutHold">Giữ phím để xem bản gốc</label>
+      <select id="shortcutHold">
+        <option value="alt">Alt</option>
+        <option value="ctrl">Ctrl</option>
+        <option value="shift">Shift</option>
+        <option value="meta">Meta / Win / Cmd</option>
+      </select>
+      <div class="hint">Nhấn giữ phím này để tạm ẩn bản dịch, nhả ra hiện lại.</div>
+
+      <div class="hint" id="shortcutStatus"></div>
     </fieldset>
 
     <fieldset>

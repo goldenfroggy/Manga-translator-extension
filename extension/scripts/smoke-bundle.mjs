@@ -70,7 +70,7 @@ globalThis.Node = { DOCUMENT_POSITION_FOLLOWING: 4 };
 
 const dir = process.argv[2] || "dist/assets";
 const files = readdirSync(dir);
-const content = files.find((f) => /^content\.ts-.*\.js$/.test(f));
+const content = files.find((f) => /^content\.ts-(?!loader-).*\.js$/.test(f));
 const background = files.find((f) => /^background\.ts-.*\.js$/.test(f));
 if (!content || !background) {
   console.error(`Không thấy bundle trong ${dir} — chạy npm run build trước.`);
