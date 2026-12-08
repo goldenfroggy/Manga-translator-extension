@@ -15,7 +15,7 @@ Tạo `backend\.env` (mẫu: `backend\.env.example`) và điền khoá API — *
 
 ```
 MANGA_LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
-MANGA_LLM_MODEL=gemini-2.0-flash
+MANGA_LLM_MODEL=gemini-3.5-flash
 MANGA_LLM_API_KEY=...
 ```
 
