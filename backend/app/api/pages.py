@@ -15,6 +15,8 @@ hình (.env trống) hoặc lỗi → vi_text rỗng + engine flag, trang vẫn 
 
 M3 (doc 02 §3): `POST /pages/{page_id}/retranslate` — dịch lại 1 vài bong bóng
 (Alt+R ở extension); chỉ gọi LLM, không chạy lại OCR/inpaint, không dùng cache.
+Khi LLM lỗi, response kèm `engine.translate_error` / `error` = {code, retryable}
+để extension tự dịch lại (lỗi tạm thời) hoặc dừng (thiếu key/model không hợp lệ).
 """
 from __future__ import annotations
 
@@ -232,12 +234,25 @@ def retranslate_page(page_id: str, req: _RetranslateReq):
         return {"page_id": page_id, "items": [], "engine": "off"}
 
     ctx = [c for c in (req.context or []) if c and c.strip()][:12]
-    items = _translator.retranslate(srcs, req.lang_src, context=ctx or None)
-    return {
+    items, info = _translator.retranslate_ex(srcs, req.lang_src, context=ctx or None)
+    out = {
         "page_id": page_id,
         "items": [{"id": int(k), "vi": v} for k, v in items.items()],
         "engine": "llm" if items else "failed",
     }
+    # Bong bóng chưa dịch được → trả lỗi có cấu trúc để extension biết có nên
+    # tự gọi lại (retryable) hay dừng (thiếu key/model không hợp lệ).
+    missing_ids = [it.id for it in req.items
+                   if it.src_text.strip() and str(it.id) not in items]
+    if missing_ids:
+        err = info or {
+            "code": "incomplete",
+            "retryable": True,
+            "message": "LLM không trả bản dịch",
+        }
+        err["missing_ids"] = missing_ids
+        out["error"] = err
+    return out
 
 
 @router.post("/chapters")

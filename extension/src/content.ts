@@ -51,6 +51,15 @@ interface ApiError {
   hint?: string;
 }
 
+/** Lỗi tầng dịch do backend trả trong `engine.translate_error` / `error`. */
+interface TranslateErrorInfo {
+  code?: string;
+  retryable?: boolean;
+  message?: string;
+  missing?: number;
+  missing_ids?: number[];
+}
+
 type ApiResult<T> = { ok: true; data: T } | { ok: false; error: ApiError };
 
 type EntryStatus = "idle" | "queued" | "processing" | "done" | "error";
@@ -69,11 +78,16 @@ interface Entry {
   retryAt?: number;
   /** Vào hàng đợi do tự cuộn (hiện toast tiến trình) thay vì do popup. */
   auto?: boolean;
+  /** Lịch tự dịch lại các bong bóng LLM chưa dịch được (chỉ lỗi tạm thời). */
+  autoRetry?: { attempts: number; timer?: number };
 }
 
 const MAX_PER_RUN = 10; // số ảnh "Dịch trang này" xử lý mỗi lần (doc 06 §3)
 const RETRY_COOLDOWN_MS = 30_000; // backend tắt → đợi rồi mới thử lại
 const PATCH_MIN_COVER = 0.3; // tỉ lệ bbox có patch → không tô nền (bẫy 2026-11-23)
+// LLM báo lỗi tạm thời (mạng/429/5xx/thiếu JSON) → tự gọi retranslate lại.
+// Lỗi cấu hình (thiếu key, key sai, model không hợp lệ) → DỪNG ngay.
+const AUTO_RETRY_DELAYS_MS = [3000, 8000, 20000, 60000];
 
 let settings: MtaSettings = { ...DEFAULTS };
 let toggleShortcut = parseShortcut(settings.shortcuts.toggle)!;
@@ -120,6 +134,7 @@ function scanImages(): void {
         e.result = undefined;
         e.status = "idle";
         e.lastError = undefined;
+        cancelAutoRetry(e);
         e.layer?.remove();
         e.layer = undefined;
         e.regionEls.clear();
@@ -139,6 +154,7 @@ function scanImages(): void {
     if (!e.img.isConnected) {
       intersection.unobserve(e.img);
       resizeObs.unobserve(e.img);
+      cancelAutoRetry(e);
       e.layer?.remove();
       entries.delete(id);
     }
@@ -211,6 +227,7 @@ async function translateEntry(entry: Entry): Promise<void> {
   }
   entry.status = "processing";
   entry.lastError = undefined;
+  cancelAutoRetry(entry);
   if (entry.auto) toast("Đang dịch ảnh khi cuộn…", "info", 2500);
 
   try {
@@ -250,20 +267,13 @@ async function translateEntry(entry: Entry): Promise<void> {
       console.warn("renderOverlay lỗi:", e);
     }
     const nVi = resp.data.regions.filter((r) => r.vi_text).length;
-    if (nVi) {
-      if (entry.auto) toast(`Đã dịch ảnh (${nVi} bong bóng).`, "info", 2500);
-    } else if (resp.data.regions.length) {
-      const eng = resp.data.engine?.translate;
-      toast(
-        eng === "off"
-          ? "Không có bản dịch: LLM chưa cấu hình trong backend/.env (MANGA_LLM_API_KEY)."
-          : "Không có bản dịch — xem log backend (kết nối/provider).",
-        "error",
-        8000
-      );
-    } else if (entry.auto) {
-      toast("Ảnh không có chữ để dịch.", "info", 2500);
+    if (nVi && entry.auto) toast(`Đã dịch ảnh (${nVi} bong bóng).`, "info", 2500);
+    if (!resp.data.regions.length) {
+      if (entry.auto) toast("Ảnh không có chữ để dịch.", "info", 2500);
+      return;
     }
+    const missing = missingRegions(entry);
+    if (missing.length) handleUntranslated(entry, missing);
   } catch (e: any) {
     entry.status = "error";
     entry.lastError = { code: "image", message: "Không lấy được dữ liệu ảnh", hint: String(e?.message || e) };
@@ -547,7 +557,185 @@ async function retranslateRegion(entry: Entry, regionId: number): Promise<void> 
     el.textContent = item.vi;
     fitText(el);
   }
+  if (!missingRegions(entry).length) cancelAutoRetry(entry);
   toast("Đã dịch lại bong bóng.", "info", 2000);
+}
+
+// ===== Tự dịch lại khi LLM báo lỗi (lỗi tạm thời) =====
+//
+// Backend trả `engine.translate_error`/`error` = {code, retryable, message}.
+// - retryable (mạng, 429, 5xx, model trả thiếu JSON…) → tự gọi
+//   `/pages/{id}/retranslate` cho các bong bóng còn thiếu, tối đa
+//   AUTO_RETRY_DELAYS_MS.length lần.
+// - KHÔNG retryable (thiếu API key, key sai, model không hợp lệ) → dừng ngay,
+//   báo người dùng sửa Cài đặt, tránh spam provider/quota.
+
+/** Lỗi cấu hình (thiếu key/key sai/model sai) — dừng, không tự thử lại. */
+function isPermanentTranslateError(info?: TranslateErrorInfo | null): boolean {
+  if (!info) return false;
+  if (info.retryable === false) return true;
+  return info.code === "config" || info.code === "auth" || info.code === "model";
+}
+
+function translateError(entry: Entry): TranslateErrorInfo | undefined {
+  return entry.result?.engine?.translate_error as TranslateErrorInfo | undefined;
+}
+
+/** Các bong bóng có chữ gốc nhưng chưa có bản dịch. */
+function missingRegions(entry: Entry): RegionResult[] {
+  return (entry.result?.regions ?? []).filter((r) => r.src_text && !r.vi_text);
+}
+
+function cancelAutoRetry(entry: Entry): void {
+  if (entry.autoRetry?.timer) clearTimeout(entry.autoRetry.timer);
+  entry.autoRetry = undefined;
+}
+
+/** Xếp các lần tự dịch lại TUẦN TỰ (nhiều ảnh cùng lỗi không dồn request). */
+let autoRetryChain: Promise<void> = Promise.resolve();
+function queueAutoRetranslate(entry: Entry): void {
+  autoRetryChain = autoRetryChain
+    .catch(() => undefined)
+    .then(() => autoRetranslateMissing(entry));
+}
+
+/** Lên lịch lần tự dịch lại kế tiếp (nếu còn lượt). */
+function scheduleAutoRetry(entry: Entry, notify: boolean): void {
+  const missing = missingRegions(entry);
+  if (!missing.length) {
+    cancelAutoRetry(entry);
+    return;
+  }
+  const st = entry.autoRetry ?? { attempts: 0 };
+  if (st.attempts >= AUTO_RETRY_DELAYS_MS.length) {
+    if (notify) {
+      toast(
+        `LLM vẫn lỗi sau ${AUTO_RETRY_DELAYS_MS.length} lần tự thử lại — ` +
+          "kiểm tra log/kết nối backend rồi tải lại trang.",
+        "error",
+        8000
+      );
+    }
+    return;
+  }
+  const delay = AUTO_RETRY_DELAYS_MS[st.attempts];
+  st.attempts += 1;
+  if (st.timer) clearTimeout(st.timer);
+  st.timer = window.setTimeout(() => {
+    st.timer = undefined;
+    queueAutoRetranslate(entry);
+  }, delay);
+  entry.autoRetry = st;
+  if (notify) {
+    toast(
+      `LLM chưa dịch được ${missing.length} bong bóng — tự thử lại sau ` +
+        `${Math.round(delay / 1000)}s (${st.attempts}/${AUTO_RETRY_DELAYS_MS.length}).`,
+      "info",
+      3000
+    );
+  }
+}
+
+/** Xử lý các bong bóng chưa dịch sau khi /pages/process trả về. */
+function handleUntranslated(entry: Entry, missing: RegionResult[]): void {
+  const info = translateError(entry);
+  if (entry.result?.engine?.translate === "off" || info?.code === "config") {
+    cancelAutoRetry(entry);
+    toast(
+      "Không có bản dịch: LLM chưa cấu hình trong backend/.env (MANGA_LLM_API_KEY).",
+      "error",
+      8000
+    );
+    return;
+  }
+  if (isPermanentTranslateError(info)) {
+    cancelAutoRetry(entry);
+    toast(
+      `Không thể dịch tự động: ${info?.message || "LLM từ chối"} — ` +
+        "kiểm tra API key/model trong Cài đặt.",
+      "error",
+      8000
+    );
+    return;
+  }
+  if (missing.length) scheduleAutoRetry(entry, true);
+}
+
+/** Gọi retranslate cho các bong bóng còn thiếu; cập nhật overlay nếu có kết quả. */
+async function autoRetranslateMissing(entry: Entry): Promise<void> {
+  if (!settings.enabled || !entry.img.isConnected || !entry.result) return;
+  const missing = missingRegions(entry);
+  if (!missing.length) {
+    cancelAutoRetry(entry);
+    return;
+  }
+  const context = (entry.result?.regions ?? [])
+    .filter((r) => r.src_text && r.vi_text)
+    .map((r) => r.src_text)
+    .slice(0, 12);
+  const resp = await sendMessage<any>({
+    action: "retranslate",
+    pageId: entry.result.page_id,
+    items: missing.map((r) => ({ id: r.id, src_text: r.src_text })),
+    context,
+    langSrc: settings.langSrc,
+  });
+  if (!settings.enabled || !entry.img.isConnected) return;
+  if (!resp) return; // extension vừa reload — không còn context để thử
+
+  if (!resp.ok) {
+    toastError(resp.error);
+    // Backend tắt/chậm: vẫn theo lịch (không tính là lỗi LLM vĩnh viễn).
+    if (resp.error.code === "backend_off" || resp.error.code === "timeout") {
+      scheduleAutoRetry(entry, false);
+    }
+    return;
+  }
+  if (resp.data?.engine === "off") {
+    cancelAutoRetry(entry);
+    toast(
+      "Không có bản dịch: LLM chưa cấu hình trong backend/.env (MANGA_LLM_API_KEY).",
+      "error",
+      8000
+    );
+    return;
+  }
+
+  const items = (resp.data?.items ?? []) as { id: number; vi: string }[];
+  let got = 0;
+  for (const item of items) {
+    if (!item?.vi) continue;
+    const region = entry.result?.regions.find((r) => r.id === item.id);
+    if (region && region.vi_text !== item.vi) {
+      region.vi_text = item.vi;
+      got += 1;
+    }
+  }
+  if (got) {
+    try {
+      renderOverlay(entry);
+    } catch (e) {
+      console.warn("renderOverlay lỗi:", e);
+    }
+    if (entry.auto) toast(`Đã tự dịch lại ${got} bong bóng.`, "info", 2500);
+  }
+
+  if (!missingRegions(entry).length) {
+    cancelAutoRetry(entry);
+    return;
+  }
+  const info: TranslateErrorInfo | undefined = resp.data?.error ?? translateError(entry);
+  if (isPermanentTranslateError(info)) {
+    cancelAutoRetry(entry);
+    toast(
+      `Không thể dịch tự động: ${info?.message || "LLM từ chối"} — ` +
+        "kiểm tra API key/model trong Cài đặt.",
+      "error",
+      8000
+    );
+    return;
+  }
+  scheduleAutoRetry(entry, false);
 }
 
 // ===== Phím tắt (sửa được ở Cài đặt → Phím tắt) =====
@@ -690,6 +878,7 @@ function translatePage(limit = MAX_PER_RUN): number {
 
 function clearOverlays(): void {
   for (const e of entries.values()) {
+    cancelAutoRetry(e);
     e.layer?.remove();
     e.layer = undefined;
     e.regionEls.clear();
