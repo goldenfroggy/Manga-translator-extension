@@ -42,6 +42,10 @@ không cần restart backend); nút **Dùng lại backend/.env** xoá ghi đè.
 4. Phím tắt trên trang (mặc định, sửa được ở **Cài đặt → Phím tắt**): giữ **Alt** = xem bản gốc;
    **Alt+T** = ẩn/hiện bản dịch; click một bong bóng (hoặc trỏ chuột) rồi **Alt+R** = dịch lại bong bóng đó.
    Tổ hợp tự đặt phải có ít nhất một phím Ctrl/Alt/Shift/Meta (hoặc F1–F12).
+5. **Tự dịch lại khi LLM lỗi tạm thời**: nếu provider lỗi mạng/429/5xx hoặc trả thiếu bản dịch,
+   extension tự gọi dịch lại các bong bóng còn trống (3s → 8s → 20s → 60s, tối đa 4 lần).
+   Chỉ **dừng** khi lỗi cấu hình: thiếu API key, key sai (401/403) hoặc model không hợp lệ
+   (404/400 báo model không tồn tại) — khi đó sửa key/model trong Cài đặt rồi tải lại trang.
 
 Backend phải chạy trước; extension báo lỗi kèm hướng dẫn khi backend tắt hoặc sai port.
 
